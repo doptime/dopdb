@@ -25,3 +25,7 @@ node_modules/
 # break `go build ./...` if committed. Never track them.
 workrounds/**/files/
 _packs/**
+
+# Local packaging / task archives
+dist/
+tasks/
