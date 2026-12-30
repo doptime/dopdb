@@ -4,31 +4,31 @@
   "users": 50,
   "docs_per_user": 50,
   "concurrency": 4,
-  "duration_ms": 10002.056625,
-  "started_at": "2026-08-19T13:15:24Z",
+  "duration_ms": 10002.076375,
+  "started_at": "2026-12-30T10:56:48Z",
   "total": {
-    "requests": 40231,
+    "requests": 49517,
     "errors": 0,
-    "ops_per_sec": 4022.2727693265783
+    "ops_per_sec": 4950.672054831215
   },
   "per_op": {
     "hincrby": {
-      "requests": 40231,
+      "requests": 49517,
       "errors_5xx": 0,
       "net_errors": 0,
       "status": {
-        "200": 40231
+        "200": 49517
       },
-      "ops_per_sec": 4022.2727693265783,
+      "ops_per_sec": 4950.672054831215,
       "latency": {
-        "min_us": 183.875,
-        "avg_us": 987507.1764311104,
-        "p50_us": 464.25,
-        "p90_us": 2107.417,
-        "p95_us": 3329,
-        "p99_us": 7374,
-        "p999_us": 17790.25,
-        "max_us": 73868.625
+        "min_us": 144.25,
+        "avg_us": 801256.9358806066,
+        "p50_us": 396.459,
+        "p90_us": 1714.333,
+        "p95_us": 2684.167,
+        "p99_us": 5892.375,
+        "p999_us": 12699.958,
+        "max_us": 47802.541
       }
     }
   }
