@@ -1,5 +1,7 @@
 # MIGRATION · MongoDB → KVRocks (CBOR storage)
 
+> **Historical record** of the v0.2 work. The key layout and several behaviours described here changed in v0.3; see [docs/UPGRADE-0.3.md](docs/UPGRADE-0.3.md).
+
 Everything below is verified against a live Redis-protocol server, both engines,
 plus the Go↔TS conformance harness:
 

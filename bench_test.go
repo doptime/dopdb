@@ -25,15 +25,13 @@ func benchSetup(b *testing.B, n int) (*Collection[string, *benchDoc], func()) {
 	opt, _ := redis.ParseURL(uri)
 	applyPoolDefaults(opt)
 	cl := redis.NewClient(opt)
-	ns := fmt.Sprintf("bench_%d", n)
+	ns := fmt.Sprintf("bench2_%d", n) // v0.2 left its layout under "bench_<n>"
 	ds := NewDatasources()
 	ds.Add("default", cl, ns)
 	SetDatasources(ds)
 	c := New[string, *benchDoc](WithCollection("bc"))
 	ctx := context.Background()
-	if cnt, _ := cl.HLen(ctx, ns+":bc").Result(); cnt < int64(n) {
-		ids := make([]string, 0, 1000)
-		docs := make([]*benchDoc, 0, 1000)
+	if cnt, _ := cl.HLen(ctx, ns+":h:bc").Result(); cnt < int64(n) {
 		m := map[string]*benchDoc{}
 		for i := 0; i < n; i++ {
 			m[fmt.Sprintf("k%06d", i)] = &benchDoc{
@@ -47,7 +45,6 @@ func benchSetup(b *testing.B, n int) (*Collection[string, *benchDoc], func()) {
 		if len(m) > 0 {
 			_ = c.HMSet(m)
 		}
-		_, _ = ids, docs
 	}
 	return c, func() { _ = cl.Close(); SetDatasources(nil) }
 }
@@ -80,7 +77,7 @@ func BenchmarkCountAll(b *testing.B) {
 	ctx := context.Background()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.backend("").countFilter(ctx, c.coll, M{}); err != nil {
+		if _, err := c.Ctx(ctx).Count(M{}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -92,7 +89,7 @@ func BenchmarkCountFiltered(b *testing.B) {
 	ctx := context.Background()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.backend("").countFilter(ctx, c.coll, M{"age": 42.0}); err != nil {
+		if _, err := c.Ctx(ctx).Count(M{"age": 42.0}); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -140,6 +137,17 @@ func BenchmarkFindSortedTopN(b *testing.B) {
 		}
 		if len(out) != 10 {
 			b.Fatalf("got %d rows", len(out))
+		}
+	}
+}
+
+func BenchmarkFindByID(b *testing.B) {
+	c, done := benchSetup(b, 20000)
+	defer done()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.Find(M{"_id": "k010000", "age": M{"$gt": 1}}, FindOpt{}); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

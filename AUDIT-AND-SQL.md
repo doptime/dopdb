@@ -1,5 +1,7 @@
 # AUDIT + SQL · round 2
 
+> **Historical record** of the v0.2 work. The key layout and several behaviours described here changed in v0.3; see [docs/UPGRADE-0.3.md](docs/UPGRADE-0.3.md).
+
 Two things in this round: a side-effect audit of the KVRocks migration, and the
 SQL query layer.
 

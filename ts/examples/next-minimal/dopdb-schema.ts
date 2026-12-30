@@ -5,7 +5,7 @@ export const schema = {
     name: f.string(),
     email: f.string().unique(),
     age: f.number().optional(),
-    owner: f.string(),
+    owner: f.string().bind("@uid"), // filled in by the server from the caller's token
   })
     .named("users")
     .ownerScope("owner"),

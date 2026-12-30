@@ -146,13 +146,19 @@ func TestUnknownOperatorMatchesNothing(t *testing.T) {
 	}
 }
 
+func sortBy(rows []row, keys []SortKey) {
+	k := newKeeper(0, rowOrder{keys: keys})
+	k.rows = rows
+	k.sorted()
+}
+
 func TestSortRows(t *testing.T) {
 	rows := []row{
 		{id: "c", doc: doc("age", int64(30), "name", "carol")},
 		{id: "a", doc: doc("age", int64(40), "name", "alice")},
 		{id: "b", doc: doc("age", int64(30), "name", "bob")},
 	}
-	sortRows(rows, []SortKey{{Field: "age", Asc: true}, {Field: "name", Asc: true}})
+	sortBy(rows, []SortKey{{Field: "age", Asc: true}, {Field: "name", Asc: true}})
 	got := []string{rows[0].id, rows[1].id, rows[2].id}
 	want := []string{"b", "c", "a"}
 	for i := range want {
@@ -161,7 +167,7 @@ func TestSortRows(t *testing.T) {
 		}
 	}
 
-	sortRows(rows, []SortKey{{Field: "age", Asc: false}})
+	sortBy(rows, []SortKey{{Field: "age", Asc: false}})
 	if rows[0].id != "a" {
 		t.Errorf("desc sort head = %q want a", rows[0].id)
 	}
@@ -174,7 +180,7 @@ func TestSortIsTypeStable(t *testing.T) {
 		{id: "2", doc: doc("v", int64(5))},
 		{id: "3", doc: doc("v", nil)},
 	}
-	sortRows(rows, []SortKey{{Field: "v", Asc: true}})
+	sortBy(rows, []SortKey{{Field: "v", Asc: true}})
 	if rows[0].id != "3" || rows[1].id != "2" || rows[2].id != "1" {
 		t.Errorf("type order = %s,%s,%s want 3,2,1 (null < number < string)", rows[0].id, rows[1].id, rows[2].id)
 	}
@@ -188,18 +194,12 @@ func TestApplyFindOptSkipLimit(t *testing.T) {
 		}
 		return out
 	}
-	got, err := applyFindOpt(mk("a", "b", "c", "d"), FindOpt{Skip: 1, Limit: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := pageOf(mk("a", "b", "c", "d"), FindOpt{Skip: 1, Limit: 2})
 	if len(got) != 2 || got[0].id != "b" || got[1].id != "c" {
 		t.Errorf("skip/limit = %v", got)
 	}
 
-	got, err = applyFindOpt(mk("a", "b"), FindOpt{Skip: 5})
-	if err != nil {
-		t.Fatal(err)
-	}
+	got = pageOf(mk("a", "b"), FindOpt{Skip: 5})
 	if len(got) != 0 {
 		t.Errorf("skip past end should be empty, got %d", len(got))
 	}

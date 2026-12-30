@@ -12,7 +12,7 @@
 GO ?= go
 export GOFLAGS = -mod=mod
 
-.PHONY: help test test-kvrocks bench vet fmt fmt-check build tidy ts ts-test ts-typecheck clean stress stress-all
+.PHONY: scripts help test test-kvrocks bench vet fmt fmt-check build tidy ts ts-test ts-typecheck clean stress stress-all
 
 help:
 	@echo "make test          - go test ./...  (integration tests skip without DOPDB_TEST_KVROCKS_URI)"
@@ -23,11 +23,17 @@ help:
 	@echo "make fmt-check     - fail if anything is unformatted"
 	@echo "make build         - go build ./..."
 	@echo "make tidy          - go mod tidy"
+	@echo "make scripts       - regenerate ts/src/scripts.ts from lua/commit.lua"
 	@echo "make ts            - build the TypeScript implementation (ts)"
 	@echo "make ts-test       - run the TypeScript test suite"
 	@echo "make ts-typecheck  - strict typecheck the TypeScript implementation"
 	@echo "make stress        - build the load/latency harness (bin/stress)"
 	@echo "make stress-all    - run the full Go-vs-TS load matrix vs local KVRocks (bench/run-all.sh)"
+
+# The commit script is shared by both engines: Go embeds lua/commit.lua, TypeScript gets
+# this copy. ts/test/spec.test.ts fails when the copy is stale.
+scripts:
+	node scripts/gen-lua.mjs
 
 test:
 	$(GO) test -count=1 ./...

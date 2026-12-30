@@ -128,6 +128,7 @@ function validate(cfg: Config): void {
       throw new Error(`config: kvrocks source "${m.name}" uri must start with redis:// or rediss:// (got "${m.uri}")`);
     }
     if (!m.namespace) throw new Error(`config: kvrocks source "${m.name}" has no namespace`);
+    if (/[:*?[\]\\{}\s]/.test(m.namespace)) throw new Error(`config: kvrocks source "${m.name}": namespace "${m.namespace}" may not contain ':', whitespace or glob characters`);
   }
 }
 

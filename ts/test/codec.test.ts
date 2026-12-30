@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { encodeValue, decodeValue, decodeDoc, canonical, uniqueSlot } from "../src/codec.js";
+import { encodeValue, decodeValue, decodeDoc, uniqueSlot } from "../src/codec.js";
 
 // The storage format moved from BSON to CBOR. These tests pin the property the
 // rest of the engine relies on: the encoding is deterministic, because Set
@@ -35,21 +35,14 @@ test("encoding is key-order independent", () => {
   assert.equal(Buffer.compare(a, b), 0);
 });
 
-test("canonical sorts nested object keys and leaves arrays alone", () => {
-  const c = canonical({ b: 1, a: { d: 2, c: 3 }, arr: [{ y: 1, x: 2 }] }) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(c), ["a", "arr", "b"]);
-  assert.deepEqual(Object.keys(c.a as object), ["c", "d"]);
-  assert.deepEqual(Object.keys((c.arr as object[])[0]), ["x", "y"]);
-});
-
 test("decodeDoc always yields a plain object", () => {
   assert.deepEqual(decodeDoc(encodeValue({ a: 1 })), { a: 1 });
   assert.deepEqual(decodeDoc(encodeValue([1, 2])), {}, "a non-object decodes to an empty doc");
 });
 
 test("uniqueSlot is stable for equal values and absent for nullish ones", () => {
-  assert.equal(uniqueSlot("ada@x.io"), uniqueSlot("ada@x.io"));
-  assert.notEqual(uniqueSlot("a@x.io"), uniqueSlot("b@x.io"));
+  assert.deepEqual(uniqueSlot("ada@x.io"), uniqueSlot("ada@x.io"));
+  assert.notDeepEqual(uniqueSlot("a@x.io"), uniqueSlot("b@x.io"));
   assert.equal(uniqueSlot(null), null, "nil claims no slot (sparse behaviour)");
   assert.equal(uniqueSlot(undefined), null);
 });

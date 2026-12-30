@@ -2,12 +2,10 @@ package dopdb
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
-	"strconv"
 	"strings"
-	"sync"
 )
 
 // ----------------------------------------------------------------------------
@@ -20,8 +18,8 @@ import (
 // A Hash collection is ONE Redis hash: field = document id, value = the CBOR
 // document. That is the redisdb layout dopdb grew out of, so HGET/HSET/HDEL/
 // HEXISTS/HLEN/HKEYS/HVALS/HSCAN/HRANDFIELD are the real commands again. The
-// capability that does not survive is server-side querying: Find/Count/FindOne
-// scan the hash and filter in-process (query.go).
+// server cannot query by content: Find/Count/FindOne evaluate the filter in-process
+// (query.go).
 // ----------------------------------------------------------------------------
 
 // ----------------------------------------------------------------------------
@@ -42,7 +40,8 @@ type Option func(*config)
 func WithDB(name string) Option { return func(c *config) { c.db = name } }
 
 // WithCollection overrides the collection name (otherwise derived from V's type
-// name). Required when V is a scalar type, whose name is not a legal collection.
+// name). Required when V is a scalar or map type. The name may not contain ':', '@',
+// '/', whitespace or glob characters; a bad one panics at startup.
 func WithCollection(name string) Option { return func(c *config) { c.collection = name } }
 
 // WithKey is an alias of WithCollection kept for familiarity with redisdb/doptime.
@@ -61,87 +60,77 @@ func WithKey(name string) Option { return WithCollection(name) }
 type Collection[K comparable, V any] struct {
 	coll string
 	ds   string // datasource name for native calls (""=default)
+	ctx  context.Context
 	plan *writePlan
 
-	vIsPtr     bool
-	vElemType  reflect.Type // underlying struct type when V is struct/*struct
-	pkFieldIdx int          // index of the field whose type is assignable to K, or -1
-	idFieldIdx int          // index of the string field tagged `json:"_id"`, or -1
-
-	idxSpecs []IndexSpec
-	idxMu    sync.Mutex
-	idxDone  map[string]bool // datasource name -> indexes ensured (lazy, once per ds)
+	structType reflect.Type // V's struct type when V is struct/*struct, else nil
+	pkFieldIdx int          // the field Save reads the key from, or -1
+	idFieldIdx int          // the string field tagged `json:"_id"`, or -1
 }
 
-// New constructs a typed Collection. On failure it logs and returns nil
-// (matching redisdb/doptime ergonomics); callers should nil-check. Index
-// declarations found in struct tags are ensured here, idempotently.
+// New constructs a typed Collection. A programming error — no derivable name, an
+// illegal one — panics, so it surfaces at startup. Indexes declared in struct tags are
+// built on the collection's first use (index.go).
 func New[K comparable, V any](opts ...Option) *Collection[K, V] {
 	cfg := &config{}
 	for _, o := range opts {
 		o(cfg)
 	}
-
 	vType := reflect.TypeOf((*V)(nil)).Elem()
 	coll := cfg.collection
 	if coll == "" {
 		coll = collectionNameByType(vType)
 	}
 	if coll == "" {
-		panic("dopdb: cannot derive collection name from scalar V; pass WithCollection(...)")
+		panic("dopdb: cannot derive a collection name from " + vType.String() + "; pass WithCollection(...)")
 	}
-
+	if err := checkName(coll); err != nil {
+		panic(err.Error())
+	}
 	c := &Collection[K, V]{
 		coll:       coll,
 		ds:         cfg.db,
+		ctx:        context.Background(),
 		plan:       buildWritePlan(vType),
 		pkFieldIdx: -1,
-		idxDone:    map[string]bool{},
+		idFieldIdx: -1,
 	}
-
 	t := vType
-	for t.Kind() == reflect.Ptr {
-		c.vIsPtr = true
+	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if t.Kind() == reflect.Struct {
-		c.vElemType = t
-		c.pkFieldIdx = primaryKeyFieldIndex(t, reflect.TypeOf((*K)(nil)).Elem())
+		c.structType = t
 		c.idFieldIdx = idFieldIndex(t)
-		c.idxSpecs = indexSpecsFromTags(t) // ensured lazily, once per datasource, on first use
+		c.pkFieldIdx = primaryKeyFieldIndex(t, reflect.TypeOf((*K)(nil)).Elem())
+		registerUniqueFields(coll, uniqueFieldsFromTags(t))
 	}
 	return c
 }
 
-// backend resolves this collection's datasource backend (ds==""→the collection's
-// bound datasource, itself ""→the registry default) and ensures the declared
-// indexes once per datasource.
-func (c *Collection[K, V]) backend(ds string) *kvBackend {
+// Ctx returns the same collection bound to ctx: every call made through it honours the
+// deadline and the cancellation.
+//
+//	user, err := users.Ctx(r.Context()).HGet(id)
+func (c *Collection[K, V]) Ctx(ctx context.Context) *Collection[K, V] {
+	cp := *c
+	cp.ctx = ctx
+	return &cp
+}
+
+// backendRaw resolves the backend for a datasource name; "" is the collection's own.
+func (c *Collection[K, V]) backendRaw(ds string) *kvBackend {
 	if ds == "" {
 		ds = c.ds
 	}
-	b := backendFor(ds)
-	c.ensureIndexes(b, ds)
-	return b
-}
-
-func (c *Collection[K, V]) ensureIndexes(b *kvBackend, ds string) {
-	if len(c.idxSpecs) == 0 {
-		return
-	}
-	c.idxMu.Lock()
-	defer c.idxMu.Unlock()
-	if c.idxDone[ds] {
-		return
-	}
-	for _, idx := range c.idxSpecs {
-		_ = b.ensureIndex(context.Background(), c.coll, idx)
-	}
-	c.idxDone[ds] = true
+	return backendFor(ds)
 }
 
 // Collection returns the underlying collection name.
 func (c *Collection[K, V]) Collection() string { return c.coll }
+
+// Kind returns KindHash.
+func (c *Collection[K, V]) Kind() Kind { return KindHash }
 
 // HttpOn exposes this collection to the HTTP data-command layer and declares
 // which commands the client may call — doptime/redisdb style, e.g.
@@ -157,141 +146,94 @@ func (c *Collection[K, V]) Collection() string { return c.coll }
 // Authorization for data commands is decided solely by this bitmask — see
 // HttpAllowed; the old per-command Grant/Deny bookkeeping is no longer required.
 func (c *Collection[K, V]) HttpOn(perms ...Perm) *Collection[K, V] {
-	p := All // debug default: every command on
-	if len(perms) > 0 {
-		p = 0
-		for _, x := range perms {
-			p |= x
-		}
-	}
-	setHTTPPerm(c.coll, p)
+	setHTTPPerm(c.coll, permsFrom(perms))
 	RegisterHttp(c)
 	return c
 }
 
-// ---- key serialization (one canonical codec; fixes redisdb's 3-way split) ----
-
-// serializeKey produces the string _id for a key. Strings pass through;
-// integer kinds use base-10; everything else is JSON-encoded. Using a single
-// codec for both write and read eliminates the redisdb bug where struct keys
-// were written via msgpack but read back via JSON (and the singular/plural
-// decoders disagreed). The result is the Redis hash FIELD name, so it must be a
-// plain string — which is also why numeric keys are base-10 rather than floats.
-func (c *Collection[K, V]) serializeKey(k K) (string, error) {
-	rv := reflect.ValueOf(k)
-	switch rv.Kind() {
-	case reflect.String:
-		return rv.String(), nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(rv.Int(), 10), nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return strconv.FormatUint(rv.Uint(), 10), nil
-	default:
-		b, err := json.Marshal(k)
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
-	}
-}
-
-func (c *Collection[K, V]) deserializeKey(id string) (K, error) {
-	var k K
-	rt := reflect.TypeOf((*K)(nil)).Elem()
-	switch rt.Kind() {
-	case reflect.String:
-		reflect.ValueOf(&k).Elem().SetString(id)
-		return k, nil
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n, err := strconv.ParseInt(id, 10, 64)
-		if err != nil {
-			return k, err
-		}
-		reflect.ValueOf(&k).Elem().SetInt(n)
-		return k, nil
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		n, err := strconv.ParseUint(id, 10, 64)
-		if err != nil {
-			return k, err
-		}
-		reflect.ValueOf(&k).Elem().SetUint(n)
-		return k, nil
-	default:
-		err := json.Unmarshal([]byte(id), &k)
-		return k, err
-	}
-}
-
 // ---- value codec ----
 
-func (c *Collection[K, V]) encode(v V) ([]byte, error) {
-	out, err := c.plan.apply(v) // modifiers + timestamps + validation, on WRITE
+// encode runs the write plan (modifiers, timestamps, validation) and returns the bytes
+// to store.
+func (c *Collection[K, V]) encode(v V) (string, error) {
+	if rv := reflect.ValueOf(v); !rv.IsValid() || rv.Kind() == reflect.Pointer && rv.IsNil() || rv.Kind() == reflect.Map && rv.IsNil() {
+		return "", invalid("cannot store a nil value in %q", c.coll)
+	}
+	out, err := c.plan.apply(v)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return encodeCBOR(out)
+	b, err := encodeCBOR(out)
+	return string(b), err
 }
 
-func (c *Collection[K, V]) decode(b []byte) (V, error) {
+// decodeAt decodes a stored document and fills V's `json:"_id"` field, if it has one,
+// with the key: the id is the hash field, so nothing else would.
+func (c *Collection[K, V]) decodeAt(raw, id string) (V, error) {
 	var v V
-	if c.vIsPtr {
-		// allocate a fresh element so each decoded value is independent
-		pv := reflect.New(c.vElemType)
-		if err := decodeCBOR(b, pv.Interface()); err != nil {
-			return v, err
+	if err := decodeCBOR([]byte(raw), &v); err != nil {
+		return v, fmt.Errorf("dopdb: decode %s[%s]: %w", c.coll, id, err)
+	}
+	if c.idFieldIdx >= 0 {
+		rv := reflect.ValueOf(&v).Elem()
+		for rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return v, nil
+			}
+			rv = rv.Elem()
 		}
-		return pv.Interface().(V), nil
-	}
-	err := decodeCBOR(b, &v)
-	return v, err
-}
-
-// decodeAt decodes a stored document and, when V declares a string field tagged
-// `json:"_id"`, fills it with the document's key.
-//
-// The document id lives in the Redis hash FIELD, not inside the stored value, so
-// nothing would otherwise populate that field. The Mongo build forced `_id` into
-// every document on write; keeping the behaviour on read costs no storage and
-// keeps `_id`-carrying structs round-tripping as they always did.
-func (c *Collection[K, V]) decodeAt(b []byte, id string) (V, error) {
-	v, err := c.decode(b)
-	if err != nil || c.idFieldIdx < 0 {
-		return v, err
-	}
-	rv := reflect.ValueOf(v)
-	for rv.Kind() == reflect.Ptr {
-		if rv.IsNil() {
-			return v, nil
-		}
-		rv = rv.Elem()
-	}
-	f := rv.Field(c.idFieldIdx)
-	if f.CanSet() && f.Kind() == reflect.String {
-		f.SetString(id)
+		rv.Field(c.idFieldIdx).SetString(id)
 	}
 	return v, nil
+}
+
+// fits reports whether a document decodes into V.
+func (c *Collection[K, V]) fits(raw string) error {
+	_, err := c.decodeAt(raw, "")
+	return err
+}
+
+func (c *Collection[K, V]) keyIDs(keys []K) ([]string, error) {
+	ids := make([]string, len(keys))
+	for i, k := range keys {
+		var err error
+		if ids[i], err = keyString(k); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
+}
+
+func (c *Collection[K, V]) keysFromIDs(ids []string) ([]K, error) {
+	out := make([]K, len(ids))
+	for i, id := range ids {
+		var err error
+		if out[i], err = parseKey[K](id); err != nil {
+			return nil, fmt.Errorf("dopdb: %s: %w", c.coll, err)
+		}
+	}
+	return out, nil
 }
 
 // ---- core methods (redisdb-compatible names) ----
 
 // HSet upserts value under key.
 func (c *Collection[K, V]) HSet(key K, value V) error {
-	id, err := c.serializeKey(key)
-	if err != nil {
-		return err
-	}
-	doc, err := c.encode(value)
-	if err != nil {
-		return err
-	}
-	return c.backend("").put(context.Background(), c.coll, id, doc)
+	return c.set(key, value, Scope{})
 }
 
-// HSetScoped atomically writes value under key only if the stored document is
-// owned by ownerVal (its ownerField == ownerVal) or absent; a document owned by
-// someone else yields ErrForbidden. This is the race-free scoped write.
+// HSetScoped writes value under key only if the stored document is absent or belongs to
+// ownerVal, and value itself does; otherwise ErrForbidden. The test and the write are
+// one atomic step.
 func (c *Collection[K, V]) HSetScoped(key K, value V, ownerField, ownerVal string) error {
-	id, err := c.serializeKey(key)
+	if ownerField == "" || ownerVal == "" {
+		return invalid("HSetScoped needs an owner field and an owner")
+	}
+	return c.set(key, value, Scope{Field: ownerField, Owner: ownerVal})
+}
+
+func (c *Collection[K, V]) set(key K, value V, s Scope) error {
+	id, err := keyString(key)
 	if err != nil {
 		return err
 	}
@@ -299,12 +241,12 @@ func (c *Collection[K, V]) HSetScoped(key K, value V, ownerField, ownerVal strin
 	if err != nil {
 		return err
 	}
-	return c.backend("").putScoped(context.Background(), c.coll, id, doc, ownerField, ownerVal)
+	return c.backendRaw("").put(c.ctx, c.coll, id, doc, s)
 }
 
 // HSetNX inserts only if the key is absent. Returns true if it was inserted.
 func (c *Collection[K, V]) HSetNX(key K, value V) (bool, error) {
-	id, err := c.serializeKey(key)
+	id, err := keyString(key)
 	if err != nil {
 		return false, err
 	}
@@ -312,18 +254,20 @@ func (c *Collection[K, V]) HSetNX(key K, value V) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return c.backend("").putIfAbsent(context.Background(), c.coll, id, doc)
+	return c.backendRaw("").putIfAbsent(c.ctx, c.coll, id, doc)
 }
 
-// Save derives the key from V's primary-key field (the first field whose type is
-// assignable to K) and upserts. Falls back to requiring an explicit key if no
-// such field exists.
+// Save upserts value under the key it carries: the `json:"_id"` field if V has one,
+// else a field named ID, else the first field of type K.
 func (c *Collection[K, V]) Save(value V) error {
 	if c.pkFieldIdx < 0 {
 		return fmt.Errorf("dopdb: Save needs a V field assignable to K; none found in %s", c.coll)
 	}
 	rv := reflect.ValueOf(value)
-	for rv.Kind() == reflect.Ptr {
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return invalid("cannot store a nil value in %q", c.coll)
+		}
 		rv = rv.Elem()
 	}
 	key, ok := rv.Field(c.pkFieldIdx).Interface().(K)
@@ -336,50 +280,44 @@ func (c *Collection[K, V]) Save(value V) error {
 // HGet returns the value for key, or ErrNoDoc.
 func (c *Collection[K, V]) HGet(key K) (V, error) {
 	var zero V
-	id, err := c.serializeKey(key)
+	id, err := keyString(key)
 	if err != nil {
 		return zero, err
 	}
-	b, err := c.backend("").get(context.Background(), c.coll, id)
+	raw, err := c.backendRaw("").get(c.ctx, c.coll, id)
 	if err != nil {
 		return zero, err // ErrNoDoc propagates
 	}
-	return c.decodeAt(b, id)
+	return c.decodeAt(raw, id)
 }
 
 // HMGet returns values aligned with keys. A missing key yields a zero value.
-// Unlike redisdb, a decode failure is returned rather than silently dropped.
 func (c *Collection[K, V]) HMGet(keys ...K) ([]V, error) {
-	ids := make([]string, len(keys))
-	for i, k := range keys {
-		id, err := c.serializeKey(k)
-		if err != nil {
-			return nil, err
-		}
-		ids[i] = id
+	ids, err := c.keyIDs(keys)
+	if err != nil {
+		return nil, err
 	}
-	docs, err := c.backend("").getMany(context.Background(), c.coll, ids)
+	docs, err := c.backendRaw("").getMany(c.ctx, c.coll, ids)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]V, len(docs))
-	for i, b := range docs {
-		if b == nil {
-			continue // missing -> zero value
+	for i, raw := range docs {
+		if raw == nil {
+			continue
 		}
-		if out[i], err = c.decodeAt(b, ids[i]); err != nil {
-			return nil, fmt.Errorf("dopdb: decode %s[%s]: %w", c.coll, ids[i], err)
+		if out[i], err = c.decodeAt(*raw, ids[i]); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
 }
 
-// HMSet upserts a batch.
+// HMSet upserts a batch: all of it or none, up to 500 documents, and per 500 beyond.
 func (c *Collection[K, V]) HMSet(kv map[K]V) error {
-	ids := make([]string, 0, len(kv))
-	docs := make([][]byte, 0, len(kv))
+	ids, docs := make([]string, 0, len(kv)), make([]string, 0, len(kv))
 	for k, v := range kv {
-		id, err := c.serializeKey(k)
+		id, err := keyString(k)
 		if err != nil {
 			return err
 		}
@@ -387,44 +325,35 @@ func (c *Collection[K, V]) HMSet(kv map[K]V) error {
 		if err != nil {
 			return err
 		}
-		ids = append(ids, id)
-		docs = append(docs, doc)
+		ids, docs = append(ids, id), append(docs, doc)
 	}
-	return c.backend("").putMany(context.Background(), c.coll, ids, docs)
+	return c.backendRaw("").putMany(c.ctx, c.coll, ids, docs, Scope{})
 }
 
 // HGetAll returns every key/value pair.
 func (c *Collection[K, V]) HGetAll() (map[K]V, error) {
-	ids, docs, err := c.backend("").all(context.Background(), c.coll)
+	out := map[K]V{}
+	err := c.backendRaw("").each(c.ctx, c.coll, Scope{}, func(id, raw string) error {
+		k, err := parseKey[K](id)
+		if err != nil {
+			return fmt.Errorf("dopdb: %s: %w", c.coll, err)
+		}
+		out[k], err = c.decodeAt(raw, id)
+		return err
+	})
 	if err != nil {
 		return nil, err
-	}
-	out := make(map[K]V, len(ids))
-	for i, id := range ids {
-		k, err := c.deserializeKey(id)
-		if err != nil {
-			return nil, fmt.Errorf("dopdb: bad key %q in %s: %w", id, c.coll, err)
-		}
-		v, err := c.decodeAt(docs[i], id)
-		if err != nil {
-			return nil, fmt.Errorf("dopdb: decode %s[%s]: %w", c.coll, id, err)
-		}
-		out[k] = v
 	}
 	return out, nil
 }
 
-// HDel removes the given keys.
+// HDel removes the given keys: all in one atomic step, up to 500.
 func (c *Collection[K, V]) HDel(keys ...K) error {
-	ids := make([]string, len(keys))
-	for i, k := range keys {
-		id, err := c.serializeKey(k)
-		if err != nil {
-			return err
-		}
-		ids[i] = id
+	ids, err := c.keyIDs(keys)
+	if err != nil {
+		return err
 	}
-	_, err := c.backend("").del(context.Background(), c.coll, ids)
+	_, err = c.backendRaw("").del(c.ctx, c.coll, ids, Scope{})
 	return err
 }
 
@@ -433,94 +362,78 @@ func (c *Collection[K, V]) Del(key K) error { return c.HDel(key) }
 
 // HExists reports whether key is present.
 func (c *Collection[K, V]) HExists(key K) (bool, error) {
-	id, err := c.serializeKey(key)
+	id, err := keyString(key)
 	if err != nil {
 		return false, err
 	}
-	return c.backend("").exists(context.Background(), c.coll, id)
+	_, err = c.backendRaw("").get(c.ctx, c.coll, id)
+	return err == nil, ignoreNoDoc(err)
 }
 
-// HKeys returns all keys.
+// HKeys returns all keys, sorted by their string form.
 func (c *Collection[K, V]) HKeys() ([]K, error) {
-	ids, err := c.backend("").ids(context.Background(), c.coll)
+	ids, err := c.backendRaw("").ids(c.ctx, c.coll, Scope{})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]K, len(ids))
-	for i, id := range ids {
-		if out[i], err = c.deserializeKey(id); err != nil {
-			return nil, fmt.Errorf("dopdb: bad key %q in %s: %w", id, c.coll, err)
-		}
-	}
-	return out, nil
+	return c.keysFromIDs(ids)
 }
 
-// HVals returns all values.
-func (c *Collection[K, V]) HVals() ([]V, error) {
-	ids, docs, err := c.backend("").all(context.Background(), c.coll)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]V, len(docs))
-	for i, b := range docs {
-		if out[i], err = c.decodeAt(b, ids[i]); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
+// HVals returns all values, in key order.
+func (c *Collection[K, V]) HVals() ([]V, error) { return c.values(M{}, FindOpt{}) }
 
 // HLen returns the document count.
 func (c *Collection[K, V]) HLen() (int64, error) {
-	return c.backend("").count(context.Background(), c.coll)
+	return c.backendRaw("").count(c.ctx, c.coll, Scope{})
 }
 
-// HIncrBy atomically increments a numeric field (dot-path) on key's document,
-// upserting if absent. A Redis hash field holds a whole document here, so this
-// is a WATCH-guarded read-modify-write rather than one command — still atomic,
-// and still not the racy in-process increment the redisdb `counter` modifier did.
+// HIncrBy atomically adds delta to a number inside key's document (dot path), creating
+// the document if it is absent. Integers stay exact 64-bit integers.
 func (c *Collection[K, V]) HIncrBy(key K, fieldPath string, delta int64) error {
-	id, err := c.serializeKey(key)
-	if err != nil {
-		return err
-	}
-	return c.backend("").incr(context.Background(), c.coll, id, fieldPath, float64(delta))
+	return c.incr(key, fieldPath, intNumber(delta))
 }
 
 // HIncrByFloat is the float form of HIncrBy.
 func (c *Collection[K, V]) HIncrByFloat(key K, fieldPath string, delta float64) error {
-	id, err := c.serializeKey(key)
+	return c.incr(key, fieldPath, floatNumber(delta))
+}
+
+func (c *Collection[K, V]) incr(key K, path string, by number) error {
+	id, err := keyString(key)
 	if err != nil {
 		return err
 	}
-	return c.backend("").incr(context.Background(), c.coll, id, fieldPath, delta)
+	_, err = c.backendRaw("").incr(c.ctx, c.coll, id, path, by, Scope{}, c.fits)
+	return err
 }
 
-// ---- the capability the KV model never had ----
+// ---- queries ----
 
-// Find runs a field-content query and returns matching values. The filter is
-// passed through SanitizeFilter first, then evaluated in-process against every
-// document of the collection (KVRocks cannot query by content). Cost is
-// therefore O(collection); see query.go for what that means in practice.
+// Find returns the values matching filter. The filter goes through SanitizeFilter and
+// is evaluated in-process, so the cost is a read of the whole collection; see query.go.
 func (c *Collection[K, V]) Find(filter M, opt FindOpt) ([]V, error) {
 	safe, err := SanitizeFilter(filter)
 	if err != nil {
 		return nil, err
 	}
-	ids, docs, err := c.backend("").find(context.Background(), c.coll, safe, opt)
+	return c.values(safe, opt)
+}
+
+func (c *Collection[K, V]) values(safe M, opt FindOpt) ([]V, error) {
+	rows, err := c.backendRaw("").find(c.ctx, c.coll, safe, opt, Scope{})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]V, len(docs))
-	for i, b := range docs {
-		if out[i], err = c.decodeAt(b, ids[i]); err != nil {
+	out := make([]V, len(rows))
+	for i, r := range rows {
+		if out[i], err = c.decodeAt(r.raw, r.id); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-// FindOne returns the first match, or ErrNoDoc.
+// FindOne returns the first match in key order, or ErrNoDoc.
 func (c *Collection[K, V]) FindOne(filter M) (V, error) {
 	var zero V
 	vs, err := c.Find(filter, FindOpt{Limit: 1})
@@ -531,6 +444,59 @@ func (c *Collection[K, V]) FindOne(filter M) (V, error) {
 		return zero, ErrNoDoc
 	}
 	return vs[0], nil
+}
+
+// Count returns how many documents match.
+func (c *Collection[K, V]) Count(filter M) (int64, error) {
+	safe, err := SanitizeFilter(filter)
+	if err != nil {
+		return 0, err
+	}
+	return c.backendRaw("").countFilter(c.ctx, c.coll, safe, Scope{})
+}
+
+func isNoDoc(err error) bool { return errors.Is(err, ErrNoDoc) }
+
+// ---- scan / sample ----
+
+// HRandField returns up to count distinct random keys (Redis HRANDFIELD).
+func (c *Collection[K, V]) HRandField(count int) ([]K, error) {
+	ids, err := c.backendRaw("").sample(c.ctx, c.coll, max(count, 1), Scope{})
+	if err != nil {
+		return nil, err
+	}
+	return c.keysFromIDs(ids)
+}
+
+// HScan reads one page of keys and values (Redis HSCAN). The cursor is the server's own
+// opaque string: pass "0" to start; the scan is complete when "0" comes back. A page may
+// be short or empty before that. match is a Redis glob on the key.
+func (c *Collection[K, V]) HScan(cursor, match string, count int64) ([]K, []V, string, error) {
+	ids, raws, next, err := c.backendRaw("").scan(c.ctx, c.coll, match, cursor, max(count, 1), Scope{})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	keys, err := c.keysFromIDs(ids)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	vals := make([]V, len(raws))
+	for i := range raws {
+		if vals[i], err = c.decodeAt(raws[i], ids[i]); err != nil {
+			return nil, nil, "", err
+		}
+	}
+	return keys, vals, next, nil
+}
+
+// HScanNoValues reads one page of keys.
+func (c *Collection[K, V]) HScanNoValues(cursor, match string, count int64) ([]K, string, error) {
+	ids, _, next, err := c.backendRaw("").scan(c.ctx, c.coll, match, cursor, max(count, 1), Scope{})
+	if err != nil {
+		return nil, "", err
+	}
+	keys, err := c.keysFromIDs(ids)
+	return keys, next, err
 }
 
 // ----------------------------------------------------------------------------
@@ -562,7 +528,7 @@ func collectionNameByType(t reflect.Type) string {
 func idFieldIndex(structT reflect.Type) int {
 	for i := 0; i < structT.NumField(); i++ {
 		f := structT.Field(i)
-		if f.Type.Kind() != reflect.String {
+		if f.Type.Kind() != reflect.String || !f.IsExported() {
 			continue
 		}
 		if name := strings.Split(f.Tag.Get("json"), ",")[0]; name == "_id" {
@@ -573,116 +539,39 @@ func idFieldIndex(structT reflect.Type) int {
 }
 
 func primaryKeyFieldIndex(structT, keyT reflect.Type) int {
-	if keyT.Kind() == reflect.Ptr {
-		keyT = keyT.Elem()
-	}
+	first := -1
 	for i := 0; i < structT.NumField(); i++ {
-		if structT.Field(i).Type.AssignableTo(keyT) {
-			return i
-		}
-	}
-	return -1
-}
-
-// indexSpecsFromTags reads `index:"..."` struct tags into IndexSpecs.
-// Supported values: "1"/"-1" (asc/desc), "text", "2dsphere", "unique"
-// (single-field unique), or combinations like "1,unique". On KVRocks only
-// "unique" has runtime effect — see IndexSpec.
-func indexSpecsFromTags(t reflect.Type) []IndexSpec {
-	var specs []IndexSpec
-	fieldName := func(f reflect.StructField) string {
-		if tag := f.Tag.Get("json"); tag != "" {
-			if name := strings.Split(tag, ",")[0]; name != "" && name != "-" {
-				return name
-			}
-		}
-		return f.Name
-	}
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		tag := f.Tag.Get("index")
-		if tag == "" {
+		f := structT.Field(i)
+		if !f.IsExported() || !f.Type.AssignableTo(keyT) {
 			continue
 		}
-		name := fieldName(f)
-		spec := IndexSpec{Name: name + "_idx"}
-		for _, part := range strings.Split(tag, ",") {
-			switch strings.TrimSpace(part) {
-			case "1", "asc", "":
-				spec.Keys = append(spec.Keys, SortKey{Field: name, Asc: true})
-			case "-1", "desc":
-				spec.Keys = append(spec.Keys, SortKey{Field: name, Asc: false})
-			case "text":
-				spec.Text = append(spec.Text, name)
-			case "2dsphere":
-				spec.Geo = append(spec.Geo, name)
-			case "unique":
-				spec.Unique = true
+		if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); name == "_id" {
+			return i
+		}
+		if first < 0 || strings.EqualFold(f.Name, "id") && !strings.EqualFold(structT.Field(first).Name, "id") {
+			first = i
+		}
+	}
+	return first
+}
+
+// uniqueFieldsFromTags reads `index:"unique"` (alone or in a list, as "1,unique"). The
+// other values — "1", "-1", "text", "2dsphere" — are accepted and mean nothing on a
+// key/value store.
+func uniqueFieldsFromTags(t reflect.Type) []string {
+	var out []string
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		for _, part := range strings.Split(f.Tag.Get("index"), ",") {
+			if strings.TrimSpace(part) != "unique" {
+				continue
 			}
-		}
-		if len(spec.Keys) == 0 && len(spec.Text) == 0 && len(spec.Geo) == 0 {
-			spec.Keys = append(spec.Keys, SortKey{Field: name, Asc: true})
-		}
-		specs = append(specs, spec)
-	}
-	return specs
-}
-
-// ---- Hash scan/sample (Redis HSCAN / HSCANNOVALUES / HRANDFIELD) ------------
-
-// keysFromIDs deserializes raw _id strings into typed keys.
-func (c *Collection[K, V]) keysFromIDs(ids []string) ([]K, error) {
-	out := make([]K, len(ids))
-	var err error
-	for i, id := range ids {
-		if out[i], err = c.deserializeKey(id); err != nil {
-			return nil, fmt.Errorf("dopdb: bad key %q in %s: %w", id, c.coll, err)
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				name = f.Name
+			}
+			out = append(out, name)
 		}
 	}
-	return out, nil
-}
-
-// HRandField returns up to count random field keys (Redis HRANDFIELD). count<=0
-// yields one. Negative-count duplicate semantics are not emulated.
-// This is the native command again — no aggregation $sample stage in between.
-func (c *Collection[K, V]) HRandField(count int) ([]K, error) {
-	ids, err := c.backend("").sample(context.Background(), c.coll, count, nil)
-	if err != nil {
-		return nil, err
-	}
-	return c.keysFromIDs(ids)
-}
-
-// HScan paginates field keys with their values (Redis HSCAN). The cursor is the
-// server's own opaque string (a field name on KVRocks), not a number: pass "0"
-// to start iteration; the returned cursor is "0" when the scan is complete. As
-// with real HSCAN a page may be short or empty while the cursor is still
-// non-zero — only a "0" cursor means "done". match is a Redis glob, applied by
-// the server.
-func (c *Collection[K, V]) HScan(cursor, match string, count int64) ([]K, []V, string, error) {
-	ids, docs, next, err := c.backend("").scan(context.Background(), c.coll, match, cursor, count, nil)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	keys, err := c.keysFromIDs(ids)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	vals := make([]V, len(docs))
-	for i := range docs {
-		if vals[i], err = c.decodeAt(docs[i], ids[i]); err != nil {
-			return nil, nil, "", fmt.Errorf("dopdb: decode %s[%s]: %w", c.coll, ids[i], err)
-		}
-	}
-	return keys, vals, next, nil
-}
-
-// HScanNoValues paginates field keys only (Redis HSCAN NOVALUES).
-func (c *Collection[K, V]) HScanNoValues(cursor, match string, count int64) ([]K, string, error) {
-	ids, _, next, err := c.backend("").scan(context.Background(), c.coll, match, cursor, count, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	keys, err := c.keysFromIDs(ids)
-	return keys, next, err
+	return out
 }

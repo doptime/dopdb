@@ -1,146 +1,124 @@
-# 04 · TypeScript equivalent (Next.js takeover · browser client · standalone Node · functional API)
+# 04 · TypeScript
 
-`ts/` is a **peer, complete implementation** of Go (not a client, not a WASM bridge). Same wire protocol, same command vocabulary, same `@`-binding / row-level isolation / permission model. **Using TS is entirely independent of Go**: it forwards to no Go backend; everything Go does on KVRocks, TS does itself. `src/kvrocks.ts`, `src/codec.ts` and `src/query.ts` are deliberate twins of the identically named Go files — same key layout, same CBOR value format, same filter dialect.
+`ts/` is a complete engine, not a client for the Go one. It needs Node 20 or later.
 
-Entry points (`package.json` exports):
-- `dopdb` — the shared schema (`collection`, `f`, `Infer`, the `Perm` constants); pulls in no node builtins and no redis client, browser-safe.
-- `dopdb/client` — the browser `fetch` client (`clientDb`, `apiClient`).
-- `dopdb/server` — the Node + KVRocks server (`createNextHandler`, `serve`, `serveFromConfig`, `serverDb`, `defineApi`).
+| Entry | For | Imports |
+|---|---|---|
+| `@kequnyang/dopdb` | the schema: `collection`, `strings`, `lists`, `sets`, `zsets`, `f`, `Infer`, the permission bits | nothing from Node: safe in a browser |
+| `@kequnyang/dopdb/client` | `clientDb`, `apiClient` | the same |
+| `@kequnyang/dopdb/server` | `serve`, `createNextHandler`, `serverDb`, `defineApi`, `KvBackend` | Node and `ioredis` |
 
-## One schema across all surfaces
+The package has no dependencies. `ioredis` is a peer dependency of the server entry.
+
+## The schema
 
 ```ts
-// dopdb-schema.ts (imported by client / server / Next.js alike)
-import { collection, f, HGet, HGetAll, HSet, HDel } from "@kequnyang/dopdb";
+import { collection, strings, lists, sets, zsets, f, ReadOnly, HSet, HDel } from "@kequnyang/dopdb";
+
 export const schema = {
   users: collection({
-    name:  f.string(),
-    email: f.string().unique(),
-    age:   f.int(),
-  }).named("users")
-    .ownerScope("owner")                    // row-level isolation (optional)
-    .httpOn(HGet | HGetAll | HSet | HDel),  // expose + authorize (no args = All, debug)
-  // orders: collection({...}).named("orders").inDb("analytics"), // bind a non-default source
+    owner:   f.string().bind("@uid"),
+    name:    f.string().trim().min(1),
+    email:   f.string().lowercase().unique(),
+    age:     f.int().optional(),
+    tags:    f.array(f.string()).optional(),
+    address: f.object({ city: f.string(), zip: f.string().optional() }).optional(),
+    joined:  f.date().createdAt(),
+  }).named("users").ownerScope("owner").httpOn(ReadOnly | HSet | HDel),
+
+  settings: strings(f.object({ theme: f.string() })).named("settings").scopedBy("@uid").httpOn(),
+  inbox:    lists(f.string()).named("inbox").scopedBy("@uid").httpOn(),
+  tags:     sets(f.string()).named("tags").httpOn(ReadOnly),
+  board:    zsets().named("board").httpOn(ReadOnly),
 };
 ```
 
-`.named()` sets both the public and storage name; `.inDb("analytics")` binds a data source (the client then adds `?ds=analytics`); `.ownerScope("owner")` declares isolation; `.httpOn(...)` exposes + authorizes (same meaning as Go). The `Perm` constants are exported from `@kequnyang/dopdb` as **BigInt** (the bitmask exceeds 32 bits across all types); bit values match Go.
+- `.named()` is the public and the storage name. `.inDb("analytics")` picks another datasource.
+- `.ownerScope(field)` needs that field to be `.bind()`-ed: the server refuses to start otherwise.
+- `.httpOn()` without arguments opens every command. The bits are `BigInt`s with the values of the Go ones.
+- `f.any<T>()` holds any JSON and is not validated.
 
-> The TS **server** handles the full command vocabulary of `02-http` (Hash + String/List/Set/ZSet), conformance-verified against Go. The typed **client** today exposes the Hash family; for String/List/Set/ZSet, drive the wire commands directly (typed client wrappers are a follow-up). See "Known differences from the Go engine" at the end of this page.
-
-## Taking over API routing in Next.js (primary deployment, zero config)
-
-App Router: drop one catch-all route file to take over `/api/*` under that path:
+## Next.js
 
 ```ts
 // app/api/[...slug]/route.ts
 import { createNextHandler } from "@kequnyang/dopdb/server";
-import { schema } from "@/dopdb-schema";  // collections declare .httpOn(...) themselves
+import { schema } from "@/dopdb-schema";
 
 export const { GET, POST, OPTIONS } = createNextHandler({
   schema,
-  kvrocks: { uri: process.env.KVROCKS_URI!, namespace: "appdb" },   // or datasources: [...]
-  jwtSecret: process.env.JWT_SECRET!,                     // HS256 secret or RS256 PEM public key
+  kvrocks: { uri: process.env.KVROCKS_URI!, namespace: "appdb" },
+  jwtSecret: process.env.JWT_SECRET!,     // an HS256 key, or an RS256 public key in PEM
 });
-
-export const runtime = "nodejs"; // the redis client is not Edge-compatible
+export const runtime = "nodejs";          // the Redis client does not run on the Edge
 ```
 
-Key points:
-- **Takeover is immediate**: `GET/POST/OPTIONS` handle `/api/hget/users`, `/api/find/orders`, `/api/<fn-name>`, etc.
-- **Prefix is configurable**: the handler reads Next.js's catch-all segment (the part after the mount point), so the prefix is whatever folder you place it in — rename `app/api/[...slug]` to `app/db/[...slug]` for `/db/*`, **no code change**; set the client's `apiBase: "/db"` to match.
-- **Lazy connect**: KVRocks connects on the first request and is reused; the CORS preflight (OPTIONS) does not touch the DB.
-- **watch (SSE)**: `GET /api/watch/<coll>` returns `text/event-stream`, pushed via `ReadableStream`. No replica set — see "watch, accurately" below.
-- Multiple sources: replace `kvrocks` with `datasources: [{ name, kvrocks }, ...]`; select per request with `?ds=`.
-- From a config file: `nextHandlerFromConfig("config.toml", { schema })`.
+The prefix is wherever the file is: in `app/db/[...slug]` it is `/db`, and the client gets `apiBase: "/db"`. The connection opens with the first request. For the Pages Router, use `srv.listener` below. A complete example is in `ts/examples/next-minimal`.
 
-Pages Router: use the standalone Node `listener` (next section): `export default (req, res) => srv.listener(req, res)`.
-
-## Standalone Node server
+## Node
 
 ```ts
-import { serve, serverDb } from "@kequnyang/dopdb/server";
+import { serve } from "@kequnyang/dopdb/server";
+
 const srv = await serve({ schema, kvrocks: { uri, namespace: "appdb" }, jwtSecret, port: 8080 });
-// multiple sources:
-//   await serve({ schema, jwtSecret, port: 8080,
-//     datasources: [{ name:"default", kvrocks:{uri,namespace:"appdb"} }, { name:"analytics", kvrocks:{uri,namespace:"analytics"} }] });
+
+await srv.db.users.hset("u1", { owner: "u1", name: "Ada", email: "ada@x.io" }); // trusted, typed
+await srv.db.inbox.as("u1").lpush("todo", "write");                             // one user's keys
+await srv.close();                                                              // ends open watches too
 ```
 
-For trusted internal reads/writes (no scope/JWT): `const db = serverDb(schema, backend); await db.users.hget("u1")`. `srv.listener` also plugs into a Pages Router API route.
+Several datasources: `datasources: [{ name: "default", kvrocks }, { name: "analytics", kvrocks }]`. From a file: `serveFromConfig("config.toml", { schema })`. Without HTTP: `serverDb(schema, new KvBackend(redis, "appdb"))`.
 
-### Permissions
+Server code is not limited to 100 rows: `find` returns every match unless you pass a `limit`.
 
-Each collection's `.httpOn(...)` bitmask authorizes its commands (default off until called) — same as Go. A legacy `Permissions` map (`grant`/`deny`, JSON-persistable) still works as a runtime override (gate order: explicit `permit` callback > `Permissions` map > the per-collection bitmask). The functional API is gated under `API::<name>`.
-
-### JWT
-
-HS256 (HMAC secret) and RS256 (PEM/SPKI public key, `createVerify("RSA-SHA256")`); rejects `none`; checks `exp`.
-
-## Browser client
+## The browser
 
 ```ts
 import { clientDb } from "@kequnyang/dopdb/client";
-const db = clientDb(schema, {
-  baseUrl: "https://api.example.com",   // your Next.js / Node dopdb server
-  getToken: () => localStorage.token,
-  // apiBase: "/db",                    // if the server is mounted under a non-/api prefix
-});
 
-await db.users.hset("u1", { name: "Ada", email: "ada@x.io", age: 30 }); // typed by the schema
-const u   = await db.users.hget("u1");      // User | null
-const all = await db.users.find({ age: { $gte: 18 } }, { limit: 20 });
-const unsub = await db.users.watch((ev) => console.log(ev.type, ev.key, ev.doc));
+const db = clientDb(schema, { baseUrl: "https://api.example.com", getToken: () => localStorage.token });
+
+const id = await db.users.hset("@uuid", { name: "Ada", email: "ada@x.io" }); // the key it got
+const u  = await db.users.hget(id);                    // typed, or null; u.joined is a Date
+const adults = await db.users.find({ age: { $gte: 18 } }, { sort: { name: 1 }, limit: 20 });
+
+await db.inbox.lpush("todo", "write", "test");         // [write, test, ...]
+await db.settings.set("ui", { theme: "dark" }, { ttl: 3600 });
+
+const stop = await db.users.watch(
+  (e) => console.log(e.type, e.key, e.doc),
+  { onReconnect: () => reload() },                     // events in the gap are gone: read again
+);
 ```
 
-The client assembles `/<apiBase>/<cmd>/<coll>`; a non-default source adds `?ds=`; keys use `?f=`. `watch` reads SSE via `fetch` streaming (it can send a Bearer token, which `EventSource` cannot). It does **not** resume: the server sends no `id:` line, so no `Last-Event-ID` is ever sent — see "watch, accurately" below.
+Errors are classes: `ValidationError` (with `fields`), `UnauthorizedError`, `ForbiddenError`, `NotFoundError`, `ConflictError`.
 
-## Functional API (`/api/<name>`)
+Whole numbers beyond 2⁵³ do not fit a JavaScript number. The server sends them exactly, and `JSON.parse` in the browser rounds them: keep such ids as strings.
+
+## Functional endpoints
 
 ```ts
 import { defineApi } from "@kequnyang/dopdb/server";
-const greet = defineApi(function greet(input: { name: string }, ctx) {
-  return { msg: `hi ${input.name}`, caller: ctx.claims["uid"] ?? null };
+
+export const greet = defineApi(function greet(input: { name: string }, ctx) {
+  return { msg: `hi ${input.name}`, caller: ctx.claims.uid ?? null };
 });
-await greet({ name: "Ada" });   // in-process, typed
+
+// in the browser, sharing only the types:
+const call = apiClient<{ greet: typeof greet }>({ baseUrl, getToken });
+const { msg } = await call("greet", { name: "Ada" });
 ```
 
-Minimal pipeline: `decode → validate (optional) → handler` (no ParamEnhancer/ResultSaver/ResponseModifier). The client calls type-safely with `apiClient<typeof api>({ baseUrl })`; handler code never reaches the browser (only input/output **types** are shared).
+`POST /api/greet` needs a grant: `permissions: new Permissions().grant("API", "greet")`, or a `permit` function.
 
-## Build / test
+## Regular expressions
 
+`$regex` runs on a built-in linear-time engine with RE2 syntax, the same as Go's. JavaScript's own engine backtracks, and one hostile pattern can stop the process. Lookaround and backreferences are 400.
+
+## Build and test
+
+```bash
+make ts            # install and build
+make ts-typecheck
+make ts-test       # what needs a server is skipped without DOPDB_TEST_KVROCKS_URI
 ```
-make ts            # cd ts && npm install && npm run build
-make ts-test       # node --import tsx --test test/*.test.ts
-make ts-typecheck  # tsc -p tsconfig.json --noEmit (strict)
-```
-
-
-## Known differences from the Go engine
-
-Two behaviours differ structurally rather than by accident. Both are pinned by
-tests so they cannot drift further, and neither is a security difference.
-
-**A collection has no declared kind.** In Go, `NewList`/`NewSet`/`NewZSet`/
-`NewString` produce distinct types, so the dispatcher knows a hash command does
-not apply to a list collection and answers `404`. In TypeScript every collection
-is `collection()` and the key layout is chosen by the command, so there is
-nothing to check against: `hgetall` on a list collection reads the (empty) hash
-key beside the list's own keys and returns `{}`. It does not touch the list's
-data. Aligning the two means giving TypeScript collections a declared kind, which
-is an API addition rather than a fix.
-
-**The typed client covers the Hash family.** For String/List/Set/ZSet, drive the
-wire commands directly.
-
-## watch, accurately
-
-`watch` on KVRocks is dopdb's own pub/sub channel, not a change stream:
-
-- **No replica set and no server configuration** are needed.
-- **No replay.** There is no resume token, the server sends no SSE `id:` line,
-  and `Last-Event-ID` is ignored — a reconnect starts fresh and events during the
-  gap are gone. The client still parses `id:` lines, which is inert today and
-  kept only so a future replay buffer needs no client change.
-- Events carry `{type, id, doc}`. The id field is `id`, not `key`.
-- Only writes made **through dopdb** are visible; a process writing the same keys
-  with `redis-cli` is not.

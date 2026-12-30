@@ -39,14 +39,14 @@ func TestSQLCompilesToFilters(t *testing.T) {
 		{"SELECT * FROM t WHERE a BETWEEN 1 AND 5", M{"a": M{"$gte": 1.0, "$lte": 5.0}}},
 		{"SELECT * FROM t WHERE a IS NULL", M{"a": nil}},
 		{"SELECT * FROM t WHERE a IS NOT NULL", M{"a": M{"$ne": nil}}},
-		{"SELECT * FROM t WHERE a LIKE 'ab%'", M{"a": M{"$regex": "^ab.*$"}}},
-		{"SELECT * FROM t WHERE a ILIKE 'ab%'", M{"a": M{"$regex": "^ab.*$", "$options": "i"}}},
+		{"SELECT * FROM t WHERE a LIKE 'ab%'", M{"a": M{"$regex": "^ab", "$options": "s"}}},
+		{"SELECT * FROM t WHERE a ILIKE 'ab%'", M{"a": M{"$regex": "^ab", "$options": "is"}}},
 		{"SELECT * FROM t WHERE addr.city = 'NY'", M{"addr.city": "NY"}},
 		{"SELECT * FROM t WHERE _id = 'k1'", M{"_id": "k1"}},
 	}
 	for _, c := range cases {
 		q := mustParse(t, c.sql)
-		if !reflect.DeepEqual(q.Filter, c.want) {
+		if !reflect.DeepEqual(q.Filter, normalize(c.want)) {
 			t.Errorf("%s\n got %#v\nwant %#v", c.sql, q.Filter, c.want)
 		}
 	}

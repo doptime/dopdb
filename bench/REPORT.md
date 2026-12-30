@@ -1,4 +1,32 @@
-# dopdb stress report — Go vs TypeScript engine
+# dopdb load report
+
+## v0.3 against v0.2
+
+**2026-12-30.** 2-core x86-64 VM, Redis 7.0.15 on the same machine, 50 users × 50 documents, 3 s per cell, the v0.2 load client for both versions. Server, client and Redis share two cores, so read these as ratios. A repeat of the single-command scenarios moved by about ±10%.
+
+Operations per second at 64 connections, and the worst p99 of the scenario:
+
+| Scenario | Go v0.2 | Go v0.3 | | TS v0.2 | TS v0.3 | |
+|---|---|---|---|---|---|---|
+| crud | 9 041 · 133 ms | 15 118 · 13 ms | 1.7× | 6 764 · 67 ms | 11 477 · 14 ms | 1.7× |
+| incr | 2 240 · 208 ms | 13 783 · 14 ms | 6.2× | 3 836 · 27 ms | 9 403 · 20 ms | 2.5× |
+| find (owner-scoped) | 228 · 642 ms | 7 668 · 23 ms | 34× | 262 · 276 ms | 5 421 · 20 ms | 21× |
+| fanout (owner-scoped) | 240 · 593 ms | 11 395 · 18 ms | 47× | 242 · 323 ms | 8 905 · 15 ms | 37× |
+| list | 21 187 | 19 748 | 0.9× | 12 171 | 14 907 | 1.2× |
+| set | 16 266 | 16 334 | 1.0× | 10 340 | 14 123 | 1.4× |
+| str | 20 553 | 18 995 | 0.9× | 11 844 | 15 555 | 1.3× |
+| zset | 14 548 | 18 120 | 1.2× | 11 565 | 11 842 | 1.0× |
+| mix | 9 198 · 701 ms | 15 553 · 23 ms | 1.7× | 8 317 · 510 ms | 12 646 · 15 ms | 1.5× |
+
+The Go numbers of **both** versions were taken with a minimal stand-in for `go-redis`, because the build machine had no module proxy. Run `make stress-all` for figures on your own hardware with the real client.
+
+What moved them: owner-scoped reads follow the owner index instead of scanning everybody's documents; a filter decodes only the fields it names; writers of different documents no longer abort each other.
+
+---
+
+# v0.2 report (historical)
+
+Findings 1 and 2 below describe the code before v0.3.
 
 **Date:** 2026-08-19 · **Run:** `bench/run.sh` matrices, 9 scenarios × concurrency {4, 16, 64}, 10s windows, HTTP keep-alive load client (`cmd/stress load`)
 

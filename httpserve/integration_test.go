@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -546,63 +547,63 @@ func TestIntegrationIncrRefusesNonNumericField(t *testing.T) {
 	}
 }
 
-// Redis deletes a list/set/zset key when its last element goes, but the owner
-// claim used to survive — so the first user to touch a key name owned it
-// forever and everyone else got a permanent 403 for a key that did not exist.
-func TestIntegrationOwnerClaimIsReleasedWhenKeyEmpties(t *testing.T) {
-	coll := "it_owner_release"
-	h, done := setupKVHandler(t,
-		[][2]string{{"LPUSH", coll}, {"RPOP", coll}, {"LLEN", coll}},
-		func() {
-			dopdb.NewList[string, string](dopdb.WithCollection(coll)).HttpOn()
-			dopdb.SetOwnerScope(coll, "owner", "uid")
-		},
-	)
+// Two users of a scoped collection have two key spaces. In v0.2 they shared one, and the
+// first to use a name owned it.
+func TestIntegrationScopedEntriesArePrivate(t *testing.T) {
+	coll := "it_private"
+	h, done := setupKVHandler(t, nil, func() {
+		dopdb.NewList[string, string](dopdb.WithCollection(coll)).HttpOn()
+		dopdb.SetOwnerScope(coll, "owner", "uid")
+	})
 	defer done()
 	u1, u2 := tokenFor(t, "u1"), tokenFor(t, "u2")
-
-	if rr := do(h, "POST", "/api/lpush/"+coll+"?f=q", `{"items":["a"]}`, u1); rr.Code != 200 {
-		t.Fatalf("u1 lpush = %d body=%s", rr.Code, rr.Body.String())
+	for tok, item := range map[string]string{u1: "a", u2: "b"} {
+		if rr := do(h, "POST", "/api/lpush/"+coll+"?f=q", `{"items":["`+item+`"]}`, tok); rr.Code != 200 {
+			t.Fatalf("lpush = %d body=%s", rr.Code, rr.Body.String())
+		}
 	}
-	// a live claim blocks another user
-	if rr := do(h, "POST", "/api/lpush/"+coll+"?f=q", `{"items":["b"]}`, u2); rr.Code != 403 {
-		t.Errorf("u2 pushing to u1's live list = %d want 403", rr.Code)
+	for tok, item := range map[string]string{u1: "a", u2: "b"} {
+		if rr := do(h, "GET", "/api/lrange/"+coll+"?f=q", "", tok); strings.TrimSpace(rr.Body.String()) != `["`+item+`"]` {
+			t.Errorf("lrange = %s want [%q]", rr.Body.String(), item)
+		}
 	}
-	// empty it: the key disappears, and so must the claim
-	for i := 0; i < 2; i++ {
-		do(h, "POST", "/api/rpop/"+coll+"?f=q", "", u1)
+	if rr := do(h, "GET", "/api/lrange/"+coll+"?f=q", "", ""); rr.Code != 401 {
+		t.Errorf("anonymous lrange = %d want 401", rr.Code)
 	}
-	if rr := do(h, "POST", "/api/lpush/"+coll+"?f=q", `{"items":["b"]}`, u2); rr.Code != 200 {
-		t.Errorf("u2 claiming the freed key name = %d want 200 (body=%s)", rr.Code, rr.Body.String())
+	// server code reaches one user's entries with As
+	l := dopdb.NewList[string, string](dopdb.WithCollection(coll))
+	if got, err := l.As("u2").LRange("q", 0, -1); err != nil || len(got) != 1 || got[0] != "b" {
+		t.Errorf("As(u2).LRange = %v, %v", got, err)
+	}
+	if n, _ := l.LLen("q"); n != 0 {
+		t.Errorf("the unowned list has %d elements", n)
 	}
 }
 
-// User entries and dopdb's bookkeeping share one keyspace, so an entry named
-// "__owner" resolved to the collection's isolation index. On KVRocks a SET over
-// a hash key converts the type instead of raising WRONGTYPE, so one such write
-// destroyed the index and broke every later scoped write in the collection.
-func TestIntegrationReservedKeyNamesAreRefused(t *testing.T) {
-	coll := "it_reserved"
-	h, done := setupKVHandler(t,
-		[][2]string{{"STRSET", coll}, {"STRGET", coll}},
-		func() {
-			dopdb.NewString[string](dopdb.WithCollection(coll)).HttpOn()
-			dopdb.SetOwnerScope(coll, "owner", "uid")
-		},
-	)
+// Layout v1 kept bookkeeping beside user entries, so "__owner" WAS the isolation index and
+// had to be refused. In v2 no entry name can reach it.
+func TestIntegrationFormerlyReservedNamesAreOrdinary(t *testing.T) {
+	coll := "it_names"
+	h, done := setupKVHandler(t, nil, func() {
+		dopdb.NewString[string](dopdb.WithCollection(coll)).HttpOn()
+		dopdb.SetOwnerScope(coll, "owner", "uid")
+	})
 	defer done()
 	u1, u2 := tokenFor(t, "u1"), tokenFor(t, "u2")
-
-	for _, bad := range []string{"__owner", "__events"} {
-		if rr := do(h, "POST", "/api/strset/"+coll+"?f="+bad, `{"v":"evil"}`, u2); rr.Code != 400 {
-			t.Errorf("strset %s = %d want 400 (body=%s)", bad, rr.Code, rr.Body.String())
+	names := []string{"__owner", "__events", "a:__uniq:b", "*", "用户:1"}
+	for _, k := range names {
+		f := url.QueryEscape(k)
+		if rr := do(h, "POST", "/api/strset/"+coll+"?f="+f, `{"v":"x"}`, u2); rr.Code != 200 {
+			t.Errorf("strset %s = %d (body=%s)", k, rr.Code, rr.Body.String())
+		}
+		if rr := do(h, "GET", "/api/strget/"+coll+"?f="+f, "", u1); rr.Code != 404 {
+			t.Errorf("u1 can read u2's %s: %d", k, rr.Code)
 		}
 	}
-	// the collection is still usable — the isolation index was not corrupted
-	if rr := do(h, "POST", "/api/strset/"+coll+"?f=normal", `{"v":"ok"}`, u1); rr.Code != 200 {
-		t.Errorf("a normal key after the attack = %d want 200 (body=%s)", rr.Code, rr.Body.String())
+	if all := decodeObj(t, do(h, "GET", "/api/strgetall/"+coll, "", u2)); len(all) != len(names) {
+		t.Errorf("strgetall = %v", all)
 	}
-	if rr := do(h, "GET", "/api/strget/"+coll+"?f=normal", "", u1); rr.Code != 200 {
-		t.Errorf("strget after the attack = %d want 200", rr.Code)
+	if all := decodeObj(t, do(h, "GET", "/api/strgetall/"+coll, "", u1)); len(all) != 0 {
+		t.Errorf("u1 sees %v", all)
 	}
 }

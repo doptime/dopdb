@@ -21,7 +21,7 @@
 // killed.
 
 import { serve } from "../src/server.js";
-import { collection, f, All } from "../src/schema.js";
+import { collection, f, All, lists, sets, strings, zsets } from "../src/schema.js";
 
 // Mirror of cmd/stress/serve.go's note struct + collections. notes is
 // owner-scoped with owner bound to the uid claim; the four native-Redis-type
@@ -43,22 +43,10 @@ const schema = {
     .named("notes")
     .ownerScope("owner")
     .httpOn(All),
-  Kv: collection({
-    _id: f.string(),
-    v: f.string().optional(),
-  }).named("kv").httpOn(All),
-  Queue: collection({
-    _id: f.string(),
-    items: f.string().optional(),
-  }).named("queue").httpOn(All),
-  Tags: collection({
-    _id: f.string(),
-    members: f.string().optional(),
-  }).named("tags").httpOn(All),
-  Board: collection({
-    _id: f.string(),
-    members: f.string().optional(),
-  }).named("board").httpOn(All),
+  Kv: strings<string>().named("kv").httpOn(All),
+  Queue: lists<string>().named("queue").httpOn(All),
+  Tags: sets<string>().named("tags").httpOn(All),
+  Board: zsets().named("board").httpOn(All),
 };
 
 function envInt(key: string, def: number): number {

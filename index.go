@@ -2,215 +2,253 @@ package dopdb
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"slices"
 	"sync"
 )
 
 // ----------------------------------------------------------------------------
-// Unique indexes.
+// Indexes: what a collection declares, and how that is kept true.
 //
-// Mongo enforced `index:"unique"` in the server and reported E11000. KVRocks has
-// no secondary indexes, so dopdb enforces the constraint itself: for each unique
-// field of a collection it keeps a side hash
+// Two kinds have meaning on a key/value store, and dopdb maintains both itself,
+// inside the same atomic commit as the document (lua/commit.lua):
 //
-//	<ns>:<coll>:__uniq:<field>   field = encoded value, value = document id
+//	unique   <ns>:u:<coll>:<field>   encoded value -> id
+//	owner    <ns>:o:<coll>:<owner>   the set of ids one owner holds
 //
-// and every write claims its values there before the document lands, releasing
-// the values it no longer holds afterwards.
+// THE DECLARATION LIVES IN THE DATABASE, in <ns>:m. An index is only as good as its
+// least careful writer: a seeding script that forgot SetOwnerScope, or the other
+// engine on an older schema, would store documents the owner index never hears of.
+// So every process first reads what the namespace already declares and maintains
+// that plus its own additions.
 //
-// Two honest limitations, both documented in docs/01-data.md:
-//   - The claim and the document write are separate commands, so a crash between
-//     them can leave a stale claim. A stale claim is self-healing: the next write
-//     of the same document id re-claims it, and a read is unaffected.
-//   - A missing/nil value is not claimed (sparse behaviour), so several documents
-//     may omit a unique field. Mongo's non-sparse unique index would have
-//     rejected the second null; this is the deliberate difference.
+// ADDING AN INDEX TO EXISTING DATA BUILDS IT, on first use. v0.2 did not: tagging a
+// field `index:"unique"` ignored every document already stored, and duplicates of
+// them were accepted.
 // ----------------------------------------------------------------------------
+
+// indexDecl is a collection's index declaration, as stored in <ns>:m.
+type indexDecl struct {
+	Owner  string   `json:"owner,omitempty"`
+	Unique []string `json:"unique,omitempty"`
+}
+
+func (d indexDecl) empty() bool { return d.Owner == "" && len(d.Unique) == 0 }
+func (d indexDecl) covers(x indexDecl) bool {
+	if x.Owner != "" && x.Owner != d.Owner {
+		return false
+	}
+	for _, f := range x.Unique {
+		if !slices.Contains(d.Unique, f) {
+			return false
+		}
+	}
+	return true
+}
+func (d indexDecl) String() string {
+	b, _ := json.Marshal(d)
+	return string(b)
+}
 
 var (
 	uniqueFields   = map[string][]string{}
 	uniqueFieldsMu sync.RWMutex
 )
 
-// registerUniqueFields records the unique-tagged fields of a collection. It is
-// called once per collection from the lazy index setup in dopdb.go.
+// registerUniqueFields adds to the unique-tagged fields of a collection.
 func registerUniqueFields(coll string, fields []string) {
-	if len(fields) == 0 {
-		return
-	}
 	uniqueFieldsMu.Lock()
 	defer uniqueFieldsMu.Unlock()
-	uniqueFields[coll] = fields
+	merged := slices.Clone(uniqueFields[coll])
+	for _, f := range fields {
+		if !slices.Contains(merged, f) {
+			merged = append(merged, f)
+		}
+	}
+	slices.Sort(merged)
+	if len(merged) > 0 {
+		uniqueFields[coll] = merged
+	}
 }
 
-// uniqueFieldsOf returns the unique-tagged fields of a collection (nil if none).
-func uniqueFieldsOf(coll string) []string {
+// localDecl is what this process declares for a collection.
+func localDecl(coll string) indexDecl {
 	uniqueFieldsMu.RLock()
 	defer uniqueFieldsMu.RUnlock()
-	return uniqueFields[coll]
+	return indexDecl{Owner: ownerFieldOf(coll), Unique: uniqueFields[coll]}
 }
 
-// uniqueValueKey renders a field value as the hash field used to claim it.
-// Encoding is canonical CBOR, so 1 and 1.0 claim the same slot exactly as two
-// equal values should.
-func uniqueValueKey(v any) (string, bool) {
+// uniqueSlot renders a field value as the hash field that claims it. A missing or
+// null value claims nothing (sparse behaviour): several documents may omit it.
+func uniqueSlot(v any) (string, bool) {
 	if v == nil {
 		return "", false
 	}
-	b, err := encodeCBOR(v)
-	if err != nil {
-		return "", false
+	b, err := encodeValue(v)
+	return string(b), err == nil
+}
+
+// slotsOf returns the unique slots a stored document occupies, by field.
+func slotsOf(raw string, unique []string) (map[string]string, error) {
+	if raw == "" || len(unique) == 0 {
+		return nil, nil
 	}
-	return string(b), true
+	m, err := pickFields(raw, unique)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(unique))
+	for _, f := range unique {
+		if s, ok := uniqueSlot(m[f]); ok {
+			out[f] = s
+		}
+	}
+	return out, nil
 }
 
-// takenSlot records one unique-value slot this call claimed, so a write that
-// never lands can give it back.
-type takenSlot struct {
-	field string
-	slot  string
-	fresh bool // true when this call created the claim (nobody held it before)
+// indexes returns the declaration this backend must maintain for coll, building
+// anything newly declared. The answer is cached until the local declaration grows.
+func (b *kvBackend) indexes(ctx context.Context, coll string) (indexDecl, error) {
+	if err := b.open(ctx); err != nil {
+		return indexDecl{}, err
+	}
+	local := localDecl(coll)
+	b.idxMu.RLock()
+	have, ok := b.idx[coll]
+	b.idxMu.RUnlock()
+	if ok && have.covers(local) {
+		return have, nil
+	}
+	b.buildMu.Lock() // one builder per process; the loser re-reads the cache
+	defer b.buildMu.Unlock()
+	b.idxMu.RLock()
+	have, ok = b.idx[coll]
+	b.idxMu.RUnlock()
+	if ok && have.covers(local) {
+		return have, nil
+	}
+
+	stored, err := b.storedDecl(ctx, coll)
+	if err != nil {
+		return indexDecl{}, err
+	}
+	if stored.Owner != "" && local.Owner != "" && stored.Owner != local.Owner {
+		return indexDecl{}, fmt.Errorf("dopdb: collection %q is owner-scoped by %q in this namespace but %q in this process; "+
+			"run RebuildIndexes to change it", coll, stored.Owner, local.Owner)
+	}
+	want := indexDecl{Owner: stored.Owner, Unique: slices.Clone(stored.Unique)}
+	if want.Owner == "" {
+		want.Owner = local.Owner
+	}
+	for _, f := range local.Unique {
+		if !slices.Contains(want.Unique, f) {
+			want.Unique = append(want.Unique, f)
+		}
+	}
+	slices.Sort(want.Unique)
+	if !stored.covers(want) {
+		if err := b.declare(ctx, coll, want); err != nil {
+			return indexDecl{}, err
+		}
+	}
+	b.cacheDecl(coll, want)
+	return want, nil
 }
 
-// claimUnique verifies and takes the unique-value slots a document needs.
-// It returns ErrDuplicate if any value is already held by a different id, plus
-// the slots it took so the caller can undo them.
-func (b *kvBackend) claimUnique(ctx context.Context, coll, id string, doc map[string]any, fields []string) ([]takenSlot, error) {
-	var taken []takenSlot
-	for _, f := range fields {
-		v, ok := doc[f]
-		if !ok {
-			continue
-		}
-		slot, ok := uniqueValueKey(v)
-		if !ok {
-			continue
-		}
-		idxKey := b.uniqKey(coll, f)
-		// HSETNX, not HGET-then-HSET. A read followed by a write is a
-		// check-then-act: two writers inserting the SAME unique value both see
-		// the slot empty, both take it, and both commit — the constraint is
-		// satisfied for neither. HSETNX makes taking the slot the same operation
-		// as finding it free.
-		fresh, err := b.rdb.HSetNX(ctx, idxKey, slot, id).Result()
-		if err != nil {
-			return taken, err
-		}
-		if !fresh {
-			holder, herr := b.rdb.HGet(ctx, idxKey, slot).Result()
-			if herr != nil && !isRedisNil(herr) {
-				return taken, herr
+func (b *kvBackend) cacheDecl(coll string, d indexDecl) {
+	b.idxMu.Lock()
+	b.idx[coll] = d
+	b.idxMu.Unlock()
+}
+
+func (b *kvBackend) storedDecl(ctx context.Context, coll string) (d indexDecl, err error) {
+	raw, err := b.rdb.HGet(ctx, b.key.meta(), "c:"+coll).Bytes()
+	if isRedisNil(err) {
+		return d, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &d)
+	}
+	return d, err
+}
+
+// declare builds the indexes over the stored documents, then records them. Recording
+// comes last: a build that dies half way is simply done again.
+func (b *kvBackend) declare(ctx context.Context, coll string, d indexDecl) error {
+	if err := b.buildIndexes(ctx, coll, d); err != nil {
+		return fmt.Errorf("dopdb: building indexes of %q: %w", coll, err)
+	}
+	return b.rdb.HSet(ctx, b.key.meta(), "c:"+coll, d.String()).Err()
+}
+
+func (b *kvBackend) buildIndexes(ctx context.Context, coll string, d indexDecl) error {
+	if d.empty() {
+		return nil
+	}
+	return b.pages(ctx, coll, func(ids, raws []string) error {
+		skip := map[string][]string{} // id -> unique fields lost to an earlier holder
+		for {
+			ops := make([]docOp, len(ids))
+			for i := range ids {
+				ops[i] = docOp{id: ids[i], mode: '=', expect: raws[i], act: 'n', doc: raws[i], skip: skip[ids[i]]}
 			}
-			if herr == nil && holder != id {
-				return taken, fmt.Errorf("%w: %s.%s", ErrDuplicate, coll, f)
-			}
-			// already ours (a rewrite of the same document), or it vanished
-			// between the two calls — either way we hold it now
-			if isRedisNil(herr) {
-				if err := b.rdb.HSet(ctx, idxKey, slot, id).Err(); err != nil {
-					return taken, err
+			_, err := b.commit(ctx, coll, d, ops)
+			var stale *staleError
+			var dup *dupError
+			switch {
+			case errors.As(err, &stale):
+				// changed since the page was read: index what is there now
+				now, gerr := b.get(ctx, coll, ids[stale.op])
+				if errors.Is(gerr, ErrNoDoc) {
+					ids, raws = slices.Delete(ids, stale.op, stale.op+1), slices.Delete(raws, stale.op, stale.op+1)
+					if len(ids) == 0 {
+						return nil
+					}
+				} else if gerr != nil {
+					return gerr
+				} else {
+					raws[stale.op] = now
 				}
-				fresh = true
+			case errors.As(err, &dup):
+				id := ids[dup.op]
+				log.Printf("dopdb: %s[%s]: the value of unique field %q is already held by another document; "+
+					"left unindexed until one of them changes", coll, id, dup.field)
+				skip[id] = append(skip[id], dup.field)
+			default:
+				return err
 			}
 		}
-		taken = append(taken, takenSlot{field: f, slot: slot, fresh: fresh})
-	}
-	return taken, nil
+	})
 }
 
-// unclaim gives back the slots a call took when its write did not land. Only the
-// slots this call CREATED are dropped: one it found already pointing at the same
-// id belongs to the stored document and must survive.
-func (b *kvBackend) unclaim(ctx context.Context, coll, id string, taken []takenSlot) {
-	for _, t := range taken {
-		if !t.fresh {
-			continue
-		}
-		if holder, err := b.rdb.HGet(ctx, b.uniqKey(coll, t.field), t.slot).Result(); err == nil && holder == id {
-			_ = b.rdb.HDel(ctx, b.uniqKey(coll, t.field), t.slot).Err()
-		}
+// RebuildIndexes drops the owner and unique indexes of this collection and builds
+// exactly what is declared now. Use it to stop enforcing a removed `unique` tag, to
+// change the owner field, or after writing documents behind dopdb's back. Reads and
+// writes are served meanwhile, but uniqueness is not guaranteed until it returns.
+func (c *Collection[K, V]) RebuildIndexes(ctx context.Context) error {
+	b := c.backendRaw("")
+	if err := b.open(ctx); err != nil {
+		return err
 	}
-}
-
-// releaseUnique drops the slots that oldDoc held and newDoc no longer does.
-// newDoc nil means the document was deleted, so every slot is released.
-func (b *kvBackend) releaseUnique(ctx context.Context, coll, id string, oldDoc, newDoc map[string]any, fields []string) {
-	if oldDoc == nil {
-		return
-	}
-	for _, f := range fields {
-		oldV, ok := oldDoc[f]
-		if !ok {
-			continue
+	b.buildMu.Lock()
+	defer b.buildMu.Unlock()
+	d := localDecl(c.coll)
+	b.cacheDecl(c.coll, d)
+	for _, pattern := range []string{b.key.uniq(c.coll, ""), b.key.owned(c.coll, "")} {
+		keys, err := b.scanKeys(ctx, escapeGlob(pattern)+"*")
+		if err != nil {
+			return err
 		}
-		oldSlot, ok := uniqueValueKey(oldV)
-		if !ok {
-			continue
-		}
-		if newDoc != nil {
-			if newSlot, ok := uniqueValueKey(newDoc[f]); ok && newSlot == oldSlot {
-				continue // still held by the same document
+		for len(keys) > 0 {
+			n := min(len(keys), 500)
+			if err := b.rdb.Del(ctx, keys[:n]...).Err(); err != nil {
+				return err
 			}
-		}
-		// only release a slot this document actually holds
-		if holder, err := b.rdb.HGet(ctx, b.uniqKey(coll, f), oldSlot).Result(); err == nil && holder == id {
-			_ = b.rdb.HDel(ctx, b.uniqKey(coll, f), oldSlot).Err()
+			keys = keys[n:]
 		}
 	}
-}
-
-// enforceUnique is the whole write-side protocol in one call: read the previous
-// document, claim the new values, and hand back the two ways the call can end.
-//
-//   - commit()   — the document was written: release the values it no longer holds.
-//   - rollback() — the write did NOT happen (error, forbidden, contention, or an
-//     insert that found the id taken): give back the values this call claimed.
-//
-// Exactly one of them must run. Without rollback, a write that fails after the
-// claim leaves the value reserved for a document that does not have it, and the
-// next writer of that value gets a spurious 409 until the process restarts.
-func (b *kvBackend) enforceUnique(ctx context.Context, coll, id string, newDoc []byte) (commit func(), rollback func(), err error) {
-	noop := func() {}
-	fields := uniqueFieldsOf(coll)
-	if len(fields) == 0 {
-		return noop, noop, nil
-	}
-	nd, err := decodeDoc(newDoc)
-	if err != nil {
-		return nil, nil, err
-	}
-	var od map[string]any
-	if prev, err := b.rdb.HGet(ctx, b.hashKey(coll), id).Bytes(); err == nil {
-		if m, derr := decodeDoc(prev); derr == nil {
-			od = m
-		}
-	} else if !isRedisNil(err) {
-		return nil, nil, err
-	}
-	taken, err := b.claimUnique(ctx, coll, id, nd, fields)
-	if err != nil {
-		// a rejected claim must not leave the earlier fields of the same
-		// document claimed either
-		b.unclaim(ctx, coll, id, taken)
-		return nil, nil, err
-	}
-	return func() { b.releaseUnique(ctx, coll, id, od, nd, fields) },
-		func() { b.unclaim(ctx, coll, id, taken) },
-		nil
-}
-
-// dropUnique releases every slot held by the given ids (used by delete).
-func (b *kvBackend) dropUnique(ctx context.Context, coll string, ids []string, docs [][]byte) {
-	fields := uniqueFieldsOf(coll)
-	if len(fields) == 0 {
-		return
-	}
-	for i, id := range ids {
-		if i >= len(docs) || docs[i] == nil {
-			continue
-		}
-		if od, err := decodeDoc(docs[i]); err == nil {
-			b.releaseUnique(ctx, coll, id, od, nil, fields)
-		}
-	}
+	return b.declare(ctx, c.coll, d)
 }

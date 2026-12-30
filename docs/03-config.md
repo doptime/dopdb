@@ -31,9 +31,11 @@ namespace = "analytics"
 KVRocks speaks the Redis protocol and has no databases-containing-collections. A datasource's logical database is therefore a **key prefix** applied to every key dopdb writes:
 
 ```
-appdb:notes            the "notes" Hash collection
-appdb:sessions:abc     one entry of the "sessions" String/List/Set/ZSet collection
+appdb:h:notes          the documents of the "notes" collection
+appdb:l:queue:mail     the entry "mail" of the List collection "queue"
 ```
+
+A namespace may not contain `:`, whitespace or glob characters. The full layout is in [`01-data.md`](./01-data.md).
 
 Two datasources pointed at the same server with different namespaces are fully isolated — that is what `?ds=` selects between. If the server also uses KVRocks' **native** namespace tokens, `password` selects that namespace and `namespace` still partitions keys inside it; the two mechanisms compose.
 
@@ -42,7 +44,7 @@ Two datasources pointed at the same server with different namespaces are fully i
 - `jwt_secret`: resolved from the env var named by `jwt_secret_env`; empty → error.
 - Each `[[kvrocks]]`'s `uri`: the env var named by `uri_env` wins, else the literal `uri`.
 - Each `[[kvrocks]]`'s `password`: the env var named by `password_env` wins, else the literal `password`.
-- Validation: at least one `[[kvrocks]]`; a `name="default"` must exist; names unique; each source needs a `uri` that starts with `redis://` or `rediss://`, and a `namespace`.
+- Validation: at least one `[[kvrocks]]`; a `name="default"` must exist; names unique; each source needs a `uri` that starts with `redis://` or `rediss://`, and a valid `namespace`.
   - A leftover `mongodb://` URI is rejected **at load time** rather than failing later at dial time.
 - `Warnings()`: lists non-fatal risks (a literal uri containing credentials, a literal password) to print at startup.
 
@@ -61,7 +63,9 @@ log.Fatal(httpserve.Serve(cfg))
 
 ### Connection pool
 
-`ConnectDatasources` raises an unset or small pool to a floor of 64 connections. The client library defaults to 10 per CPU, which starves on a small container: the scoped write and the in-document increment each hold a connection across a `WATCH` round trip, so a handful of concurrent writers can exhaust the pool and surface as *"connection pool timeout"* rather than as honest contention. An explicit `?pool_size=` in the URL always wins.
+`ConnectDatasources` raises a small or unset pool to 64 connections. An explicit `?pool_size=` in the URL wins. All watchers of a collection share one connection.
+
+`httpserve.ServeWithHandle` is the same with a `Close`: it returns once the port is bound, or with the error, and `Close` lets requests finish, ends the open watches and hands the connections back.
 
 ## Wiring (TS)
 

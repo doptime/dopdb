@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   matchFilter,
-  sortDocs,
+  compareRows,
   sortKeysFromMap,
   applyProjection,
   compareValues,
@@ -16,6 +16,10 @@ import {
 // a divergence between the two engines shows up here first.
 
 const doc = (o: Doc): Doc => o;
+const sortDocs = (rows: Doc[], keys: { field: string; asc: boolean }[]): void => {
+  const row = (d: Doc) => ({ id: String(d._id), doc: d, raw: Buffer.alloc(0) });
+  rows.sort((a, b) => compareRows(row(a), row(b), keys));
+};
 
 test("equality, arrays and absent fields", () => {
   const d = doc({ name: "Ada", age: 30, tags: ["a", "b"] });

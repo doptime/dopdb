@@ -2,127 +2,120 @@ package dopdb
 
 import (
 	"context"
-	"encoding/json"
+	_ "embed"
 	"errors"
 	"fmt"
-	"math"
+	"hash/maphash"
 	"math/rand"
-	"sort"
+	"slices"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
 // ----------------------------------------------------------------------------
-// KVRocks-direct backend + multi-datasource registry.
+// The KVRocks backend: connections, the one write path, and the reads.
 //
-// The Store/Codec abstraction is gone: dopdb is bound directly to KVRocks
-// (Apache Kvrocks — a RocksDB-backed store speaking the Redis protocol). Values
-// cross this boundary as CBOR bytes the generic Collection produced.
+// dopdb is bound directly to the Redis protocol; there is no Store abstraction.
+// Key names come from layout.go, index declarations from index.go, change events
+// from events.go, and the query engine from query.go.
 //
-// LAYOUT. KVRocks has no databases-with-collections, so a datasource's logical
-// database becomes a key namespace and each collection becomes one Redis key:
+// ONE WRITE PATH. Every change to a Hash document — HSET, HSETNX, HDEL, HMSET,
+// HINCRBY, scoped or not — is mutate(): read what is stored, decide what it becomes,
+// commit the decision only if nothing moved in between (lua/commit.lua). v0.2 had
+// six paths that each re-implemented the ownership test, the unique claims, the
+// rollback and the event around WATCH or around nothing at all, and the bugs lived
+// in the differences between them.
 //
-//	<ns>:<coll>                  HASH   the Hash collection: field = document id,
-//	                                    value = the CBOR document
-//	<ns>:<coll>:<key>            STRING/LIST/SET/ZSET for the String/List/Set/ZSet
-//	                                    collection types — native Redis types, so
-//	                                    every L*/S*/Z* command is the real command
-//	<ns>:<coll>:__owner          HASH   key -> owner, the row-isolation index for
-//	                                    the non-Hash types (a native list has no
-//	                                    document to carry an owner field)
-//	<ns>:<coll>:__uniq:<field>   HASH   unique-index claims (index.go)
-//	<ns>:<coll>:__events         channel for WATCH (see watch)
-//
-// This is the redisdb layout dopdb originally came from, which is why the Hash
-// family maps onto HGET/HSET/HDEL/HEXISTS/HLEN/HKEYS/HVALS/HSCAN/HRANDFIELD
-// one-for-one. What KVRocks cannot do is query by content: FIND/COUNT/FINDONE
-// scan and filter in-process (query.go).
-//
-// Multiple datasources are supported at runtime: the config file may declare
-// several [[kvrocks]] sources; a request selects one with ?ds=<name>, defaulting
-// to the source named "default".
+// The compare-and-set is per DOCUMENT. WATCH is per key, and a collection is one
+// key, so two users writing two different documents used to abort each other.
 // ----------------------------------------------------------------------------
 
-// kvBackend is one KVRocks namespace dopdb talks to directly.
+// scanPage is how many elements one HSCAN/SCAN round trip asks for, and how many
+// documents one HMGET or one commit carries.
+const scanPage = 500
+
+//go:embed lua/commit.lua
+var commitSource string
+
+var commitScript = redis.NewScript(commitSource)
+
+// kvBackend is one namespace on one server.
 type kvBackend struct {
 	rdb *redis.Client
-	ns  string // key namespace prefix ("" = keys are unprefixed)
+	ns  string
+	key layout
+	hub hub
+
+	opened atomic.Bool
+	openMu sync.Mutex
+
+	idxMu   sync.RWMutex
+	idx     map[string]indexDecl // coll -> what must be maintained
+	buildMu sync.Mutex
+
+	seed  maphash.Seed
+	lanes [256]sync.Mutex
+}
+
+func newBackend(rdb *redis.Client, ns string) *kvBackend {
+	b := &kvBackend{rdb: rdb, ns: ns, key: newLayout(ns), idx: map[string]indexDecl{}, seed: maphash.MakeSeed()}
+	b.hub.b = b
+	return b
 }
 
 // isRedisNil reports the "no such key/field" condition.
 func isRedisNil(err error) bool { return errors.Is(err, redis.Nil) }
 
-// scanPage is how many fields one HSCAN round trip asks for while walking a
-// whole collection (FIND/COUNT/HGETALL-with-scope). It bounds memory per round
-// trip without making a large collection chatty.
-const scanPage = int64(512)
+// ErrLayout is returned when a namespace holds data written by an older dopdb.
+var ErrLayout = errors.New("dopdb: namespace is not on key layout v2")
 
-func (b *kvBackend) prefix() string {
-	if b.ns == "" {
-		return ""
+// open checks the namespace once per process. A fresh namespace is stamped with the
+// layout version; one that holds unstamped keys is refused, because reading v0.2
+// data through the v2 layout would look like an empty database and the first write
+// would make that permanent.
+func (b *kvBackend) open(ctx context.Context) error {
+	if b.opened.Load() {
+		return nil
 	}
-	return b.ns + ":"
-}
-
-// hashKey is the Redis key holding a Hash collection.
-func (b *kvBackend) hashKey(coll string) string { return b.prefix() + coll }
-
-// memberKey is the Redis key holding one String/List/Set/ZSet entry.
-func (b *kvBackend) memberKey(coll, key string) string { return b.prefix() + coll + ":" + key }
-
-// entryKey is memberKey with the reserved-name check that every String/List/Set/
-// ZSet path must pass.
-//
-// User entries and dopdb's own bookkeeping (the owner index, the change channel,
-// the unique-index claim hashes) share one keyspace, so an entry literally named
-// "__owner" resolves to the same Redis key as the collection's isolation index.
-// Enumeration already skipped those names; the WRITE paths did not, and that is
-// the dangerous direction: on KVRocks a SET over an existing hash key does not
-// raise WRONGTYPE the way stock Redis does — it converts the key to a string.
-// One such write therefore destroys the whole collection's owner index and every
-// later scoped write fails. The names are refused instead.
-func (b *kvBackend) entryKey(coll, key string) (string, error) {
-	rk := b.memberKey(coll, key)
-	if key == "" || isReservedKey(rk) {
-		return "", fmt.Errorf("%w: %q", ErrReservedKey, key)
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	if b.opened.Load() {
+		return nil
 	}
-	return rk, nil
-}
-
-// memberPattern is the glob matching every entry of a non-Hash collection.
-func (b *kvBackend) memberPattern(coll, glob string) string {
-	if glob == "" {
-		glob = "*"
-	}
-	return b.prefix() + coll + ":" + glob
-}
-
-// ownerKey is the row-isolation index for the non-Hash collection types.
-func (b *kvBackend) ownerKey(coll string) string { return b.prefix() + coll + ":__owner" }
-
-// uniqKey is the claim hash backing one unique index.
-func (b *kvBackend) uniqKey(coll, field string) string {
-	return b.prefix() + coll + ":__uniq:" + field
-}
-
-// eventChannel is the pub/sub channel WATCH subscribes to.
-func (b *kvBackend) eventChannel(coll string) string { return b.prefix() + coll + ":__events" }
-
-// reservedSuffixes are the bookkeeping keys that must never be mistaken for a
-// user entry when a non-Hash collection is enumerated.
-var reservedSuffixes = []string{":__owner", ":__events"}
-
-func isReservedKey(k string) bool {
-	for _, s := range reservedSuffixes {
-		if strings.HasSuffix(k, s) {
-			return true
+	v, err := b.rdb.HGet(ctx, b.key.meta(), "layout").Result()
+	switch {
+	case err == nil && v == layoutVersion:
+	case err == nil:
+		return fmt.Errorf("%w: namespace %q is on layout %q; upgrade dopdb", ErrLayout, b.ns, v)
+	case !isRedisNil(err):
+		return err
+	default:
+		if b.ns != "" {
+			found := ""
+			if err := b.eachKey(ctx, escapeGlob(b.key.prefix)+"*", func(keys []string) bool {
+				if len(keys) > 0 {
+					found = keys[0]
+				}
+				return found == ""
+			}); err != nil {
+				return err
+			}
+			if found != "" {
+				return fmt.Errorf("%w: %q already holds keys (e.g. %q). For dopdb v0.2 data run "+
+					"`go run github.com/doptime/dopdb/cmd/dopdb-migrate -from %s -to <new namespace>`; "+
+					"if they are not dopdb's, run `HSET %s layout %s` once", ErrLayout, b.ns, found, b.ns, b.key.meta(), layoutVersion)
+			}
+		}
+		if err := b.rdb.HSet(ctx, b.key.meta(), "layout", layoutVersion).Err(); err != nil {
+			return err
 		}
 	}
-	return strings.Contains(k, ":__uniq:")
+	b.opened.Store(true)
+	return nil
 }
 
 // ----------------------------------------------------------------------------
@@ -146,12 +139,16 @@ func NewDatasources() *Datasources {
 // Add registers a client + key namespace under name. Call Add("default", ...)
 // for the default source.
 func (d *Datasources) Add(name string, rdb *redis.Client, namespace string) {
+	if err := checkNamespace(namespace); err != nil {
+		panic(err.Error())
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.m[name] = &kvBackend{rdb: rdb, ns: namespace}
+	d.m[name] = newBackend(rdb, namespace)
 }
 
-// get resolves a backend by name; "" or an unknown name falls back to default.
+// get resolves a backend by name; "" is the default source. An unknown name is NOT
+// the default: falling back sent a typo's writes into the wrong namespace.
 func (d *Datasources) get(name string) (*kvBackend, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -159,9 +156,6 @@ func (d *Datasources) get(name string) (*kvBackend, bool) {
 		name = d.def
 	}
 	b, ok := d.m[name]
-	if !ok {
-		b, ok = d.m[d.def]
-	}
 	return b, ok
 }
 
@@ -184,6 +178,15 @@ func (d *Datasources) Names() []string {
 	return out
 }
 
+// EndWatches ends every open watch stream (graceful shutdown).
+func (d *Datasources) EndWatches() {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for _, b := range d.m {
+		b.hub.close()
+	}
+}
+
 // Close disconnects every registered client.
 func (d *Datasources) Close() error {
 	d.mu.Lock()
@@ -191,6 +194,7 @@ func (d *Datasources) Close() error {
 	var first error
 	seen := map[*redis.Client]bool{}
 	for _, b := range d.m {
+		b.hub.close()
 		if seen[b.rdb] {
 			continue
 		}
@@ -210,7 +214,7 @@ type DatasourceConfig struct {
 	// URI is a redis:// (or rediss://) URL, e.g. redis://localhost:6666.
 	URI string
 	// Namespace prefixes every key this datasource writes. It is the KVRocks
-	// stand-in for a Mongo database name.
+	// stand-in for a database name. It may not contain ':' (see layout.go).
 	Namespace string
 	// Password authenticates the connection. On KVRocks the password also
 	// selects the server-side namespace when namespace tokens are configured.
@@ -225,10 +229,17 @@ type DatasourceConfig struct {
 //	dopdb.SetDatasources(ds)
 func ConnectDatasources(ctx context.Context, sources []DatasourceConfig) (*Datasources, error) {
 	ds := NewDatasources()
+	fail := func(err error) (*Datasources, error) {
+		_ = ds.Close() // the sources already opened must not leak
+		return nil, err
+	}
 	for _, s := range sources {
+		if err := checkNamespace(s.Namespace); err != nil {
+			return fail(err)
+		}
 		opt, err := redis.ParseURL(s.URI)
 		if err != nil {
-			return nil, err
+			return fail(fmt.Errorf("dopdb: datasource %q: bad URI", s.Name)) // the URI may hold a password
 		}
 		if s.Password != "" {
 			opt.Password = s.Password
@@ -237,18 +248,24 @@ func ConnectDatasources(ctx context.Context, sources []DatasourceConfig) (*Datas
 		client := redis.NewClient(opt)
 		if err := client.Ping(ctx).Err(); err != nil {
 			_ = client.Close()
-			return nil, err
+			return fail(fmt.Errorf("dopdb: datasource %q: %w", s.Name, err))
 		}
 		ds.Add(s.Name, client, s.Namespace)
+		// A namespace still on the old layout must stop the server from starting,
+		// not surface later as an empty database.
+		if b, ok := ds.get(s.Name); ok {
+			if err := b.open(ctx); err != nil {
+				return fail(fmt.Errorf("dopdb: datasource %q: %w", s.Name, err))
+			}
+		}
 	}
 	return ds, nil
 }
 
 // minPoolSize is the connection-pool floor dopdb applies when the URL does not
-// set one. go-redis defaults to 10 per CPU, which starves on a small container:
-// the scoped write and the in-document increment each hold a connection across
-// a WATCH round trip, so a handful of concurrent writers can exhaust the pool
-// and surface as "connection pool timeout" rather than as contention.
+// set one. go-redis defaults to 10 per CPU, which starves on a small container: a
+// burst of concurrent requests would exhaust it and surface as "connection
+// pool timeout" rather than as latency.
 const minPoolSize = 64
 
 // applyPoolDefaults raises an unset or too-small pool to minPoolSize. An explicit
@@ -263,1010 +280,769 @@ func applyPoolDefaults(opt *redis.Options) {
 }
 
 // process-wide registry, installed by Serve / SetDatasources.
-var defaultDatasources *Datasources
+var registered atomic.Pointer[Datasources]
 
 // HasDatasource reports whether the process registry knows this datasource name.
 // The HTTP layer uses it to reject an unknown ?ds= instead of silently serving
 // the default one.
 func HasDatasource(name string) bool {
-	if defaultDatasources == nil {
-		return false
-	}
-	return defaultDatasources.Has(name)
+	d := registered.Load()
+	return d != nil && d.Has(name)
 }
 
 // SetDatasources installs the process-wide datasource registry.
-func SetDatasources(d *Datasources) { defaultDatasources = d }
+func SetDatasources(d *Datasources) { registered.Store(d) }
 
 // backendFor resolves the backend for a datasource name (""=default), panicking
 // if no registry is configured — the deliberate "fail loud at startup" contract.
 func backendFor(ds string) *kvBackend {
-	if defaultDatasources == nil {
+	d := registered.Load()
+	if d == nil {
 		panic("dopdb: no datasources configured; call dopdb.SetDatasources(...) or dopdb.Serve(...) first")
 	}
-	b, ok := defaultDatasources.get(ds)
+	b, ok := d.get(ds)
 	if !ok {
-		panic("dopdb: datasource not found and no default registered: " + ds)
+		panic("dopdb: no datasource named " + strconv.Quote(ds) + " is registered")
 	}
 	return b
 }
 
-// ---- change events ----------------------------------------------------------
-//
-// Mongo change streams are replaced by an explicit publication: every mutating
-// Hash operation publishes to <ns>:<coll>:__events. This works on any
-// Redis-protocol server without requiring notify-keyspace-events to be enabled,
-// and it delivers the decoded document rather than a resume-token cursor.
-//
-// The trade-off is stated plainly: only writes made THROUGH dopdb are seen. A
-// process writing the same keys with redis-cli is invisible to watchers.
+// ---- the write path ----------------------------------------------------------
 
-type changeEvent struct {
-	Op  string          `json:"op"`
-	ID  string          `json:"id"`
-	Doc json.RawMessage `json:"doc,omitempty"`
+// docOp is one operation of a commit; the fields mirror lua/commit.lua.
+type docOp struct {
+	id     string
+	mode   byte   // '*' any, '0' absent, '=' exactly expect
+	expect string // the bytes this decision was based on ("" = none)
+	act    byte   // 's' store, 'd' delete, 'n' index maintenance only
+	doc    string
+	event  byte     // 'u' marks an update
+	skip   []string // unique fields not to claim (index build)
 }
 
-// publish emits one change event. Failures are ignored: a watcher missing an
-// event must never fail the write that produced it.
-func (b *kvBackend) publish(ctx context.Context, coll, op, id string, doc []byte) {
-	ev := changeEvent{Op: op, ID: id}
-	if len(doc) > 0 {
-		if m, err := decodeDoc(doc); err == nil {
-			if j, err := json.Marshal(m); err == nil {
-				ev.Doc = j
+type staleError struct{ op int }
+
+func (e *staleError) Error() string { return "dopdb: document changed concurrently" }
+
+type dupError struct {
+	op          int
+	coll, field string
+}
+
+func (e *dupError) Error() string { return ErrDuplicate.Error() + ": " + e.coll + "." + e.field }
+func (e *dupError) Unwrap() error { return ErrDuplicate }
+
+// commit applies ops atomically: all of them, or none. It returns whether each id
+// existed. A failed expectation is a *staleError, a taken unique value a *dupError.
+func (b *kvBackend) commit(ctx context.Context, coll string, d indexDecl, ops []docOp) ([]bool, error) {
+	keys := []string{b.key.docs(coll)}
+	names := []string{""} // key index -> unique field, for the error message
+	at := map[string]int{}
+	keyIdx := func(key, field string) int {
+		i, ok := at[key]
+		if !ok {
+			keys, names = append(keys, key), append(names, field)
+			i = len(keys)
+			at[key] = i
+		}
+		return i
+	}
+	args := make([]any, 0, 2+len(ops)*11)
+	args = append(args, b.key.events(coll), len(ops))
+	for _, o := range ops {
+		was, err := slotsOf(o.expect, d.Unique)
+		if err != nil {
+			return nil, fmt.Errorf("dopdb: %s[%s]: %w", coll, o.id, err)
+		}
+		now, err := slotsOf(o.doc, d.Unique)
+		if err != nil {
+			return nil, err
+		}
+		oldOwner, err := ownerOf(o.expect, d.Owner)
+		if err != nil {
+			return nil, err
+		}
+		owner, err := ownerOf(o.doc, d.Owner)
+		if err != nil {
+			return nil, err
+		}
+		about := owner // whose event this is; a delete is its last owner's
+		if o.act == 'd' {
+			about = oldOwner
+		}
+		args = append(args, o.id, string(o.mode), o.expect, string(o.act), o.doc, string(o.event), about)
+
+		var claim, free []any
+		for _, f := range d.Unique {
+			slot, has := now[f]
+			if has && !slices.Contains(o.skip, f) {
+				claim = append(claim, keyIdx(b.key.uniq(coll, f), f), slot)
+			}
+			if prev, had := was[f]; had && (!has || prev != slot) {
+				free = append(free, keyIdx(b.key.uniq(coll, f), f), prev)
 			}
 		}
+		args = append(append(args, len(claim)/2), claim...)
+		args = append(append(args, len(free)/2), free...)
+		add, rem := 0, 0
+		if owner != "" {
+			add = keyIdx(b.key.owned(coll, owner), "")
+		}
+		if oldOwner != "" && oldOwner != owner {
+			rem = keyIdx(b.key.owned(coll, oldOwner), "")
+		}
+		args = append(args, add, rem)
 	}
-	payload, err := json.Marshal(ev)
+
+	res, err := commitScript.Run(ctx, b.rdb, keys, args...).Slice()
 	if err != nil {
-		return
+		return nil, err
 	}
-	_ = b.rdb.Publish(ctx, b.eventChannel(coll), payload).Err()
+	if len(res) < 2 {
+		return nil, fmt.Errorf("dopdb: commit answered %v", res)
+	}
+	switch res[0] {
+	case "ok":
+		flags, _ := res[1].(string)
+		existed := make([]bool, len(ops))
+		for i := range existed {
+			existed[i] = i < len(flags) && flags[i] == '1'
+		}
+		if len(res) > 2 && res[2] == int64(1) {
+			b.publishAll(ctx, coll, d, ops, existed)
+		}
+		return existed, nil
+	case "stale":
+		return nil, &staleError{op: replyIndex(res[1])}
+	case "dup":
+		field := ""
+		if k := replyIndex(res[2]) + 1; k > 0 && k <= len(names) {
+			field = names[k-1]
+		}
+		return nil, &dupError{op: replyIndex(res[1]), coll: coll, field: field}
+	}
+	return nil, fmt.Errorf("dopdb: commit answered %v", res)
 }
 
-// ---- index ------------------------------------------------------------------
+// replyIndex turns Lua's 1-based index into a Go one.
+func replyIndex(v any) int { n, _ := v.(int64); return int(n) - 1 }
 
-// ensureIndex records an index declaration. On KVRocks only Unique has runtime
-// meaning (see index.go); the others are accepted and inert so struct tags keep
-// their vocabulary. It never errors — there is nothing to create on the server.
-func (b *kvBackend) ensureIndex(ctx context.Context, coll string, idx IndexSpec) error {
-	_ = ctx
-	if !idx.Unique {
-		return nil
-	}
-	fields := make([]string, 0, len(idx.Keys))
-	for _, k := range idx.Keys {
-		fields = append(fields, k.Field)
-	}
-	if len(fields) == 0 {
-		return nil
-	}
-	existing := uniqueFieldsOf(coll)
-	for _, f := range fields {
-		found := false
-		for _, e := range existing {
-			if e == f {
-				found = true
-				break
-			}
-		}
-		if !found {
-			existing = append(existing, f)
-		}
-	}
-	registerUniqueFields(coll, existing)
-	return nil
+// verdict is what mutate's callback decides a document becomes.
+type verdict struct {
+	act byte // 's' store doc, 'd' delete, 0 leave alone
+	doc string
+	ev  byte
 }
 
-// ---- optimistic transactions -------------------------------------------------
-//
-// WATCH is Redis's compare-and-set primitive and dopdb uses it for the two
-// operations that must read-then-write a document: the scoped write and the
-// in-document increment. Its granularity is the KEY, and a Hash collection is
-// ONE key — so a concurrent write to any document in the collection aborts the
-// transaction, not just a write to the same document. That is the price of the
-// one-hash-per-collection layout (which is what makes HGET/HSET/HSCAN the real
-// commands), and it is paid in retries rather than in correctness: an aborted
-// transaction never writes.
-//
-// watchRetry therefore retries generously with jittered backoff, and reports a
-// contention error rather than silently dropping the write if it truly cannot
-// land.
+const maxAttempts = 200
 
-const watchAttempts = 64
-
-func watchRetry(ctx context.Context, rdb *redis.Client, what string, keys []string, txf func(*redis.Tx) error) error {
-	for i := 0; i < watchAttempts; i++ {
-		err := rdb.Watch(ctx, txf, keys...)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, redis.TxFailedErr) {
-			return err
-		}
-		// contended: back off a little, with jitter so retries de-synchronise
-		delay := time.Duration(i+1) * 200 * time.Microsecond
-		if delay > 20*time.Millisecond {
-			delay = 20 * time.Millisecond
-		}
-		jitter := time.Duration(rand.Int63n(int64(delay) + 1))
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay/2 + jitter):
-		}
-	}
-	return errors.New("dopdb: write contention on " + what)
-}
-
-// ---- writes ------------------------------------------------------------------
-
-func (b *kvBackend) put(ctx context.Context, coll, id string, doc []byte) error {
-	commit, rollback, err := b.enforceUnique(ctx, coll, id, doc)
-	if err != nil {
-		return err
-	}
-	existed, err := b.rdb.HExists(ctx, b.hashKey(coll), id).Result()
-	if err != nil {
-		rollback()
-		return err
-	}
-	if err := b.rdb.HSet(ctx, b.hashKey(coll), id, doc).Err(); err != nil {
-		rollback()
-		return err
-	}
-	commit()
-	op := "insert"
-	if existed {
-		op = "replace"
-	}
-	b.publish(ctx, coll, op, id, doc)
-	return nil
-}
-
-// putScoped is the atomic scoped write: it succeeds only when the stored
-// document is absent or already owned by ownerVal. WATCH/MULTI/EXEC closes the
-// check-then-act window that a plain read-then-write would open (the Mongo build
-// got the same guarantee from a filtered upsert).
-func (b *kvBackend) putScoped(ctx context.Context, coll, id string, doc []byte, ownerField, ownerVal string) error {
-	hk := b.hashKey(coll)
-	existed := false
-	txf := func(tx *redis.Tx) error {
-		prev, err := tx.HGet(ctx, hk, id).Bytes()
-		if err != nil && !isRedisNil(err) {
-			return err
-		}
-		existed = err == nil
-		if existed {
-			m, derr := decodeDoc(prev)
-			if derr != nil {
-				return derr
-			}
-			if cur, ok := m[ownerField]; ok && !equalValues(cur, ownerVal) {
-				return ErrForbidden
-			}
-		}
-		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
-			p.HSet(ctx, hk, id, doc)
-			return nil
-		})
-		return err
-	}
-	commit, rollback, err := b.enforceUnique(ctx, coll, id, doc)
-	if err != nil {
-		return err
-	}
-	if err := watchRetry(ctx, b.rdb, coll+":"+id, []string{hk}, txf); err != nil {
-		// forbidden, or contention exhausted: the write did NOT happen, so the
-		// values this call claimed must not stay claimed
-		rollback()
-		return err
-	}
-	commit()
-	op := "insert"
-	if existed {
-		op = "replace"
-	}
-	b.publish(ctx, coll, op, id, doc)
-	return nil
-}
-
-func (b *kvBackend) putIfAbsent(ctx context.Context, coll, id string, doc []byte) (bool, error) {
-	commit, rollback, err := b.enforceUnique(ctx, coll, id, doc)
-	if err != nil {
-		return false, err
-	}
-	inserted, err := b.rdb.HSetNX(ctx, b.hashKey(coll), id, doc).Result()
-	if err != nil {
-		rollback()
-		return false, err
-	}
-	if !inserted {
-		// the id was taken, so nothing was written — releasing the values this
-		// call claimed is what keeps a no-op insert from blocking a later,
-		// legitimate writer of the same unique value
-		rollback()
-		return false, nil
-	}
-	commit()
-	b.publish(ctx, coll, "insert", id, doc)
-	return true, nil
-}
-
-func (b *kvBackend) putMany(ctx context.Context, coll string, ids []string, docs [][]byte) error {
+// mutate is the write path. decide sees what is stored under ids[i] and returns what
+// it becomes; it runs again if the document changed before the commit, so it must
+// have no side effects. The batch lands all-or-nothing up to scanPage documents, and
+// per scanPage documents beyond that. blind says decide ignores the stored value, so
+// a collection with no indexes is written in one round trip.
+func (b *kvBackend) mutate(ctx context.Context, coll string, ids []string, blind bool, decide func(i int, old string, exists bool) (verdict, error)) ([]bool, error) {
 	if len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
-	if len(uniqueFieldsOf(coll)) > 0 {
-		// with a unique constraint each document needs its own claim/release
+	d, err := b.indexes(ctx, coll)
+	if err != nil {
+		return nil, err
+	}
+	existed := make([]bool, 0, len(ids))
+	for from := 0; from < len(ids); from += scanPage {
+		to := min(from+scanPage, len(ids))
+		off := from
+		e, err := b.mutatePage(ctx, coll, d, ids[from:to], blind && d.empty(), func(i int, old string, ok bool) (verdict, error) {
+			return decide(off+i, old, ok)
+		})
+		if err != nil {
+			return nil, err
+		}
+		existed = append(existed, e...)
+	}
+	return existed, nil
+}
+
+func (b *kvBackend) mutatePage(ctx context.Context, coll string, d indexDecl, ids []string, blind bool, decide func(int, string, bool) (verdict, error)) ([]bool, error) {
+	if len(ids) == 1 && !blind {
+		// Writers of one document in this process queue here instead of failing each
+		// other's compare-and-set; only other processes are left to retry against.
+		lane := &b.lanes[maphash.String(b.seed, coll+"\x00"+ids[0])%uint64(len(b.lanes))]
+		lane.Lock()
+		defer lane.Unlock()
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		olds := make([]*string, len(ids))
+		if !blind {
+			var err error
+			if olds, err = b.getMany(ctx, coll, ids); err != nil {
+				return nil, err
+			}
+		}
+		existed := make([]bool, len(ids))
+		ops := make([]docOp, 0, len(ids))
+		opAt := make([]int, 0, len(ids))
 		for i, id := range ids {
-			if err := b.put(ctx, coll, id, docs[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	pairs := make([]any, 0, len(ids)*2)
-	for i, id := range ids {
-		pairs = append(pairs, id, docs[i])
-	}
-	if err := b.rdb.HSet(ctx, b.hashKey(coll), pairs...).Err(); err != nil {
-		return err
-	}
-	for i, id := range ids {
-		b.publish(ctx, coll, "replace", id, docs[i])
-	}
-	return nil
-}
-
-// incr atomically adds delta to a numeric field (dot path) of a document,
-// upserting the document if absent. Redis HINCRBYFLOAT increments a hash FIELD,
-// but a field here holds a whole CBOR document, so the increment is an optimistic
-// read-modify-write guarded by WATCH — still atomic, just not a single command.
-// applyIncr computes the new value of a numeric field inside a decoded document.
-//
-// A field that already holds a string, bool, array or object is REFUSED
-// (ErrFieldType) rather than replaced by a number: Mongo's $inc refused it too,
-// and silently overwriting is data loss dressed up as success. An absent field —
-// or one explicitly null — starts from zero, which destroys nothing.
-func applyIncr(m map[string]any, fieldPath string, delta float64) error {
-	cur := 0.0
-	if v, ok := lookupPath(m, fieldPath); ok && v != nil {
-		f, isNum := asFloat(v)
-		if !isNum {
-			return fmt.Errorf("%w: %s holds %s", ErrFieldType, fieldPath, typeName(v))
-		}
-		cur = f
-	}
-	next := cur + delta
-	// Keep an integral result an integer. CBOR is typed, so writing 25.0 where
-	// the struct field is an int would make the document undecodable on the next
-	// read — the same reason Mongo's $inc kept int+int an int.
-	if next == math.Trunc(next) && !math.IsInf(next, 0) {
-		setPath(m, fieldPath, int64(next))
-	} else {
-		setPath(m, fieldPath, next)
-	}
-	return nil
-}
-
-func (b *kvBackend) incr(ctx context.Context, coll, id, fieldPath string, delta float64) error {
-	return b.incrScoped(ctx, coll, id, fieldPath, delta, "", "")
-}
-
-// incrScoped is the increment, with the ownership test INSIDE the transaction.
-//
-// The check used to live in the HTTP dispatcher: "does a document with this id
-// and this owner exist?", then a separate, unscoped increment. That is a
-// check-then-act with two failure modes, both reachable by an owner racing their
-// own delete-and-recreate:
-//
-//   - the document is gone by the time the increment runs, and the increment
-//     UPSERTS it — creating a document with no owner field at all. Scoped reads
-//     never match it and scoped deletes never reach it: a permanent ghost row.
-//   - a third party recreates the id in the window, and the increment lands on
-//     THEIR document.
-//
-// So the owner test moved in here, beside the write, under the same WATCH. When
-// ownerField is empty the call is unscoped and behaves as before; when it is set,
-// a missing document is ErrForbidden rather than an upsert — there is nothing to
-// own yet, and inventing an unowned row is exactly the bug.
-func (b *kvBackend) incrScoped(ctx context.Context, coll, id, fieldPath string, delta float64, ownerField, ownerVal string) error {
-	hk := b.hashKey(coll)
-	scoped := ownerField != ""
-	txf := func(tx *redis.Tx) error {
-		var m map[string]any
-		prev, err := tx.HGet(ctx, hk, id).Bytes()
-		switch {
-		case isRedisNil(err):
-			if scoped {
-				// no document to own: refuse rather than create an unowned one
-				return ErrForbidden
-			}
-			m = map[string]any{}
-		case err != nil:
-			return err
-		default:
-			if m, err = decodeDoc(prev); err != nil {
-				return err
-			}
-			if scoped {
-				cur, ok := m[ownerField]
-				if !ok || !equalValues(cur, ownerVal) {
-					return ErrForbidden
+			o := docOp{id: id, mode: '*'}
+			if !blind {
+				if o.mode = '0'; olds[i] != nil {
+					o.mode, o.expect, existed[i] = '=', *olds[i], true
 				}
 			}
+			v, err := decide(i, o.expect, existed[i])
+			if err != nil {
+				return nil, err
+			}
+			if v.act == 0 || v.act == 'd' && !blind && !existed[i] {
+				continue
+			}
+			o.act, o.doc, o.event = v.act, v.doc, v.ev
+			ops, opAt = append(ops, o), append(opAt, i)
 		}
-		if err := applyIncr(m, fieldPath, delta); err != nil {
-			return err
+		if len(ops) == 0 {
+			return existed, nil
 		}
-		doc, err := encodeCBOR(m)
+		flags, err := b.commit(ctx, coll, d, ops)
+		var stale *staleError
+		if errors.As(err, &stale) {
+			if err := pause(ctx, attempt); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
-			p.HSet(ctx, hk, id, doc)
-			return nil
-		})
-		if err == nil {
-			b.publish(ctx, coll, "update", id, doc)
+		for k, i := range opAt {
+			existed[i] = flags[k]
 		}
-		return err
+		return existed, nil
 	}
-	return watchRetry(ctx, b.rdb, coll+":"+id, []string{hk}, txf)
+	return nil, fmt.Errorf("dopdb: write contention on %s:%s", coll, ids[0])
+}
+
+// pause backs off with jitter so that retrying writers spread out.
+func pause(ctx context.Context, attempt int) error {
+	limit := min(time.Duration(attempt+1)*200*time.Microsecond, 20*time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Duration(rand.Int63n(int64(limit) + 1))):
+		return nil
+	}
+}
+
+// put stores one document. scope, when on, must own what is stored there now.
+func (b *kvBackend) put(ctx context.Context, coll, id, doc string, s Scope) error {
+	return b.putMany(ctx, coll, []string{id}, []string{doc}, s)
+}
+
+func (b *kvBackend) putMany(ctx context.Context, coll string, ids, docs []string, s Scope) error {
+	for i := range docs {
+		if ok, err := s.owns(docs[i]); err != nil {
+			return err
+		} else if !ok {
+			return fmt.Errorf("dopdb: collection %q is scoped by %q, but the encoded document does not carry the caller's id there "+
+				"(is the field missing from the Go type, or rewritten by a mod tag?)", coll, s.Field)
+		}
+	}
+	_, err := b.mutate(ctx, coll, ids, !s.On(), func(i int, old string, exists bool) (verdict, error) {
+		if exists {
+			if ok, err := s.owns(old); err != nil {
+				return verdict{}, err
+			} else if !ok {
+				return verdict{}, ErrForbidden
+			}
+		}
+		return verdict{act: 's', doc: docs[i]}, nil
+	})
+	return err
+}
+
+// putIfAbsent stores a document only when the id is free, whoever holds it.
+func (b *kvBackend) putIfAbsent(ctx context.Context, coll, id, doc string) (bool, error) {
+	existed, err := b.mutate(ctx, coll, []string{id}, false, func(_ int, _ string, exists bool) (verdict, error) {
+		if exists {
+			return verdict{}, nil
+		}
+		return verdict{act: 's', doc: doc}, nil
+	})
+	return err == nil && !existed[0], err
+}
+
+// del removes documents and returns how many existed. Under a scope every id must be
+// the caller's: a foreign or absent one is ErrForbidden and then nothing is deleted.
+func (b *kvBackend) del(ctx context.Context, coll string, ids []string, s Scope) (int64, error) {
+	ids = dedupe(ids)
+	existed, err := b.mutate(ctx, coll, ids, !s.On(), func(_ int, old string, exists bool) (verdict, error) {
+		if s.On() {
+			if ok, err := s.owns(old); err != nil {
+				return verdict{}, err
+			} else if !exists || !ok {
+				return verdict{}, ErrForbidden
+			}
+		}
+		return verdict{act: 'd'}, nil
+	})
+	var n int64
+	for _, e := range existed {
+		if e {
+			n++
+		}
+	}
+	return n, err
+}
+
+// incr adds to a number inside a document and returns the new value. An absent field,
+// or a null one, starts from zero; anything else that is not a number is refused. An
+// absent document is created — except under a scope, where that would make a row
+// nobody owns.
+//
+// check decodes the result into the collection's type before it is stored. Without it,
+// incrementing a string field that a document happened to lack stored a number there,
+// and from then on every read of the whole collection failed on that one document.
+func (b *kvBackend) incr(ctx context.Context, coll, id, path string, by number, s Scope, check func(doc string) error) (any, error) {
+	if path == "" || path == "_id" || hasPrefixByte(path, '$') {
+		return nil, invalid("cannot increment field %q", path)
+	}
+	var result any
+	next := func(old any) (any, error) {
+		v, err := by.addTo(old, path)
+		result = v
+		return v, err
+	}
+	_, err := b.mutate(ctx, coll, []string{id}, false, func(_ int, old string, exists bool) (verdict, error) {
+		if s.On() {
+			if ok, err := s.owns(old); err != nil {
+				return verdict{}, err
+			} else if !exists || !ok {
+				return verdict{}, ErrForbidden
+			}
+		}
+		doc, done := "", false
+		var err error
+		if exists {
+			if doc, done, err = spliceNumber(old, path, next); err != nil {
+				return verdict{}, err
+			}
+		}
+		if !done {
+			m, err := decodeDoc([]byte(old))
+			if err != nil {
+				return verdict{}, err
+			}
+			cur, _ := lookupPath(m, path)
+			v, err := next(cur)
+			if err != nil {
+				return verdict{}, err
+			}
+			if err := setPathStrict(m, path, v); err != nil {
+				return verdict{}, err
+			}
+			enc, err := encodeCBOR(m)
+			if err != nil {
+				return verdict{}, err
+			}
+			doc = string(enc)
+		}
+		if ok, err := s.owns(doc); err != nil {
+			return verdict{}, err
+		} else if !ok {
+			return verdict{}, ErrForbidden // the increment would give the document away
+		}
+		if err := check(doc); err != nil {
+			return verdict{}, fmt.Errorf("%w: %s cannot hold that number: %w", ErrFieldType, path, err)
+		}
+		return verdict{act: 's', doc: doc, ev: 'u'}, nil
+	})
+	return result, err
+}
+
+func hasPrefixByte(s string, c byte) bool { return len(s) > 0 && s[0] == c }
+
+func dedupe(ids []string) []string {
+	if len(ids) < 2 {
+		return ids
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // ---- reads -------------------------------------------------------------------
 
-func (b *kvBackend) get(ctx context.Context, coll, id string) ([]byte, error) {
-	raw, err := b.rdb.HGet(ctx, b.hashKey(coll), id).Bytes()
-	if isRedisNil(err) {
-		return nil, ErrNoDoc
+func (b *kvBackend) get(ctx context.Context, coll, id string) (string, error) {
+	if err := b.open(ctx); err != nil {
+		return "", err
 	}
+	raw, err := b.rdb.HGet(ctx, b.key.docs(coll), id).Result()
+	if isRedisNil(err) {
+		return "", ErrNoDoc
+	}
+	return raw, err
+}
+
+// getScoped is get, with someone else's document reported as absent.
+func (b *kvBackend) getScoped(ctx context.Context, coll, id string, s Scope) (string, error) {
+	raw, err := b.get(ctx, coll, id)
 	if err != nil {
-		return nil, err
+		return "", err
+	}
+	if ok, err := s.owns(raw); err != nil || !ok {
+		return "", errors.Join(err, ErrNoDoc)
 	}
 	return raw, nil
 }
 
-func (b *kvBackend) getMany(ctx context.Context, coll string, ids []string) ([][]byte, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	vals, err := b.rdb.HMGet(ctx, b.hashKey(coll), ids...).Result()
-	if err != nil {
+// getMany returns documents aligned with ids; nil means absent.
+func (b *kvBackend) getMany(ctx context.Context, coll string, ids []string) ([]*string, error) {
+	if err := b.open(ctx); err != nil {
 		return nil, err
 	}
-	out := make([][]byte, len(ids))
-	for i := range ids {
-		if i < len(vals) {
-			if s, ok := vals[i].(string); ok {
-				out[i] = []byte(s)
+	out := make([]*string, 0, len(ids))
+	for from := 0; from < len(ids); from += scanPage {
+		page := ids[from:min(from+scanPage, len(ids))]
+		vals, err := b.rdb.HMGet(ctx, b.key.docs(coll), page...).Result()
+		if err != nil {
+			return nil, err
+		}
+		for i := range page {
+			var p *string
+			if i < len(vals) {
+				if s, ok := vals[i].(string); ok {
+					p = &s
+				}
 			}
+			out = append(out, p)
 		}
 	}
 	return out, nil
 }
 
-func (b *kvBackend) del(ctx context.Context, coll string, ids []string) (int64, error) {
-	if len(ids) == 0 {
-		return 0, nil
+// owned reports whether the owner index can answer for this scope.
+func (b *kvBackend) owned(ctx context.Context, coll string, s Scope) (string, bool, error) {
+	if !s.On() {
+		return "", false, b.open(ctx)
 	}
-	if len(uniqueFieldsOf(coll)) > 0 {
-		if docs, err := b.getMany(ctx, coll, ids); err == nil {
-			b.dropUnique(ctx, coll, ids, docs)
-		}
-	}
-	// One HDEL per id, pipelined: same single round trip as a batched HDEL, but
-	// each reply says whether THAT id existed, so the change events are exact
-	// instead of announcing a deletion for every id in a mixed batch.
-	pipe := b.rdb.Pipeline()
-	cmds := make([]*redis.IntCmd, len(ids))
-	for i, id := range ids {
-		cmds[i] = pipe.HDel(ctx, b.hashKey(coll), id)
-	}
-	if _, err := pipe.Exec(ctx); err != nil && !isRedisNil(err) {
-		return 0, err
-	}
-	var n int64
-	for i, cmd := range cmds {
-		if cmd.Val() > 0 {
-			n += cmd.Val()
-			b.publish(ctx, coll, "delete", ids[i], nil)
-		}
-	}
-	return n, nil
+	d, err := b.indexes(ctx, coll)
+	return b.key.owned(coll, s.Owner), err == nil && d.Owner == s.Field, err
 }
 
-func (b *kvBackend) exists(ctx context.Context, coll, id string) (bool, error) {
-	return b.rdb.HExists(ctx, b.hashKey(coll), id).Result()
-}
-
-func (b *kvBackend) ids(ctx context.Context, coll string) ([]string, error) {
-	out, err := b.rdb.HKeys(ctx, b.hashKey(coll)).Result()
+// ids lists the ids in scope, sorted.
+func (b *kvBackend) ids(ctx context.Context, coll string, s Scope) ([]string, error) {
+	set, indexed, err := b.owned(ctx, coll, s)
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(out)
-	return out, nil
+	var out []string
+	switch {
+	case indexed:
+		out, err = b.rdb.SMembers(ctx, set).Result()
+	case !s.On():
+		out, err = b.rdb.HKeys(ctx, b.key.docs(coll)).Result()
+	default:
+		err = b.each(ctx, coll, s, func(id, _ string) error { out = append(out, id); return nil })
+	}
+	slices.Sort(out)
+	return slices.Compact(out), err
 }
 
-func (b *kvBackend) all(ctx context.Context, coll string) ([]string, [][]byte, error) {
-	m, err := b.rdb.HGetAll(ctx, b.hashKey(coll)).Result()
+func (b *kvBackend) count(ctx context.Context, coll string, s Scope) (int64, error) {
+	set, indexed, err := b.owned(ctx, coll, s)
+	switch {
+	case err != nil:
+		return 0, err
+	case indexed:
+		return b.rdb.SCard(ctx, set).Result()
+	case !s.On():
+		return b.rdb.HLen(ctx, b.key.docs(coll)).Result()
+	}
+	ids, err := b.ids(ctx, coll, s)
+	return int64(len(ids)), err
+}
+
+// each visits every document in scope once, in no particular order. A scoped visit
+// follows the owner index, so it reads what the caller owns and nothing else; the
+// owner is still checked on every document, so a stale index can only hide a row,
+// never reveal one.
+func (b *kvBackend) each(ctx context.Context, coll string, s Scope, fn func(id, raw string) error) error {
+	set, indexed, err := b.owned(ctx, coll, s)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	ids := make([]string, 0, len(m))
-	for id := range m {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids) // HGETALL order is unspecified; make it reproducible
-	docs := make([][]byte, len(ids))
-	for i, id := range ids {
-		docs[i] = []byte(m[id])
-	}
-	return ids, docs, nil
-}
-
-func (b *kvBackend) count(ctx context.Context, coll string) (int64, error) {
-	return b.rdb.HLen(ctx, b.hashKey(coll)).Result()
-}
-
-// rawHscan is one raw HSCAN round trip. The cursor is the server's own opaque
-// value — on KVRocks it is a field name (a string), not a number — so it is
-// passed through as a string and never parsed as a uint. go-redis's typed
-// HScan hard-codes ReadUint on the cursor and errors on KVRocks, so this uses
-// the raw Do. Returns the flat [field0, value0, field1, value1, ...] pairs and
-// the next cursor; next == "0" means the iteration is done.
-func (b *kvBackend) rawHscan(ctx context.Context, key, cursor, match string, count int64) ([]string, string, error) {
-	args := []interface{}{"HSCAN", key, cursor}
-	if match != "" {
-		args = append(args, "MATCH", match)
-	}
-	args = append(args, "COUNT", count)
-	val, err := b.rdb.Do(ctx, args...).Result()
-	if err != nil {
-		return nil, "", err
-	}
-	parts, ok := val.([]interface{})
-	if !ok || len(parts) != 2 {
-		return nil, "", fmt.Errorf("dopdb: HSCAN reply %T, want [cursor, pairs]", val)
-	}
-	cur, ok := parts[0].(string)
-	if !ok {
-		return nil, "", fmt.Errorf("dopdb: HSCAN cursor %T is not a string", parts[0])
-	}
-	raw, ok := parts[1].([]interface{})
-	if !ok {
-		return nil, "", fmt.Errorf("dopdb: HSCAN pairs %T is not a list", parts[1])
-	}
-	pairs := make([]string, 0, len(raw))
-	for _, e := range raw {
-		s, ok := e.(string)
-		if !ok {
-			return nil, "", fmt.Errorf("dopdb: HSCAN pair %T is not a string", e)
-		}
-		pairs = append(pairs, s)
-	}
-	return pairs, cur, nil
-}
-
-// rawScan is one raw keyspace SCAN round trip. As with HSCAN the cursor is an
-// opaque string (a key name on KVRocks), so it is passed through unparsed.
-func (b *kvBackend) rawScan(ctx context.Context, cursor, pattern string, count int64) ([]string, string, error) {
-	val, err := b.rdb.Do(ctx, "SCAN", cursor, "MATCH", pattern, "COUNT", count).Result()
-	if err != nil {
-		return nil, "", err
-	}
-	parts, ok := val.([]interface{})
-	if !ok || len(parts) != 2 {
-		return nil, "", fmt.Errorf("dopdb: SCAN reply %T, want [cursor, keys]", val)
-	}
-	cur, ok := parts[0].(string)
-	if !ok {
-		return nil, "", fmt.Errorf("dopdb: SCAN cursor %T is not a string", parts[0])
-	}
-	raw, ok := parts[1].([]interface{})
-	if !ok {
-		return nil, "", fmt.Errorf("dopdb: SCAN keys %T is not a list", parts[1])
-	}
-	keys := make([]string, 0, len(raw))
-	for _, e := range raw {
-		s, ok := e.(string)
-		if !ok {
-			return nil, "", fmt.Errorf("dopdb: SCAN key %T is not a string", e)
-		}
-		keys = append(keys, s)
-	}
-	return keys, cur, nil
-}
-
-func (b *kvBackend) walk(ctx context.Context, coll string, visit func(id string, raw []byte) (bool, error)) error {
-	cursor := "0"
-	hk := b.hashKey(coll)
-	for {
-		vals, next, err := b.rawHscan(ctx, hk, cursor, "", scanPage)
+	if indexed {
+		ids, err := b.rdb.SMembers(ctx, set).Result()
 		if err != nil {
 			return err
 		}
-		for i := 0; i+1 < len(vals); i += 2 {
-			cont, err := visit(vals[i], []byte(vals[i+1]))
-			if err != nil {
+		return b.eachOf(ctx, coll, ids, s, fn)
+	}
+	return b.pages(ctx, coll, func(ids, raws []string) error {
+		for i := range ids {
+			if ok, err := s.owns(raws[i]); err != nil {
 				return err
-			}
-			if !cont {
-				return nil
-			}
-		}
-		cursor = next
-		if cursor == "0" {
-			return nil
-		}
-	}
-}
-
-// find is the FIND/FINDONE path: scan the collection, decode each document,
-// evaluate the (already sanitized) filter in-process, then sort/skip/limit/project.
-func (b *kvBackend) find(ctx context.Context, coll string, filter M, opt FindOpt) ([]string, [][]byte, error) {
-	order := rowOrder{keys: effectiveSortKeys(opt)}
-	// Sorting needs the decoded document; without a sort the id is the only
-	// ordering key, so matched documents can be released as soon as they match.
-	needDoc := len(order.keys) > 0 || len(opt.Projection) > 0
-
-	var (
-		rows []row
-		heap *topN
-	)
-	if n := retainCap(opt); n > 0 {
-		heap = newTopN(n, order)
-	}
-
-	// An empty filter matches everything, so with no sort and no projection the
-	// documents never need to be decoded at all — the id and the stored bytes are
-	// the whole answer. That is the "page through the collection" query, and
-	// decoding every document to throw the result away was most of its cost.
-	skipDecode := len(filter) == 0 && !needDoc
-
-	err := b.walk(ctx, coll, func(id string, raw []byte) (bool, error) {
-		var doc map[string]any
-		if !skipDecode {
-			var derr error
-			if doc, derr = decodeDoc(raw); derr != nil {
-				return false, derr
-			}
-			doc["_id"] = id // the id lives in the hash field, not in the document
-			if !matchFilter(doc, filter) {
-				return true, nil
-			}
-		}
-		r := row{id: id, doc: doc, raw: raw}
-		if !needDoc {
-			r.doc = nil // let the decoded map go; nothing downstream reads it
-		}
-		if heap != nil {
-			heap.push(r)
-		} else {
-			rows = append(rows, r)
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if heap != nil {
-		rows = heap.sorted()
-	} else {
-		// A total order with the id as the final tiebreak: HSCAN order is
-		// unspecified and may differ between two servers holding the same data.
-		sort.SliceStable(rows, func(i, j int) bool { return order.less(rows[i], rows[j]) })
-	}
-
-	rows, err = applyFindOpt(rows, opt)
-	if err != nil {
-		return nil, nil, err
-	}
-	ids := make([]string, len(rows))
-	docs := make([][]byte, len(rows))
-	for i, r := range rows {
-		ids[i] = r.id
-		docs[i] = r.raw
-	}
-	return ids, docs, nil
-}
-
-// countFilter counts documents matching an (already sanitized) filter.
-func (b *kvBackend) countFilter(ctx context.Context, coll string, filter M) (int64, error) {
-	// "How many documents are there?" is a single command. Scanning and decoding
-	// the whole collection to answer it — which is what this did — is pure waste:
-	// measured at ~53ms and 12MB on 20k documents, versus one HLEN.
-	if len(filter) == 0 {
-		return b.count(ctx, coll)
-	}
-	var n int64
-	err := b.walk(ctx, coll, func(id string, raw []byte) (bool, error) {
-		doc, derr := decodeDoc(raw)
-		if derr != nil {
-			return false, derr
-		}
-		doc["_id"] = id
-		if matchFilter(doc, filter) {
-			n++
-		}
-		return true, nil
-	})
-	return n, err
-}
-
-// watch subscribes to the collection's change channel and invokes emit for each
-// event. For a scoped collection (scope non-nil) an event is delivered only when
-// its document satisfies the owner predicate; delete events carry no document
-// and are therefore not delivered to scoped watchers — the same visible
-// behaviour the change-stream implementation had. Returns when ctx is cancelled
-// or emit reports the consumer is gone.
-func (b *kvBackend) watch(ctx context.Context, coll string, scope M, emit func(op, id string, raw []byte) error) error {
-	sub := b.rdb.Subscribe(ctx, b.eventChannel(coll))
-	defer func() { _ = sub.Close() }()
-	if _, err := sub.Receive(ctx); err != nil {
-		return err
-	}
-	ch := sub.Channel()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case msg, ok := <-ch:
-			if !ok {
-				return nil
-			}
-			var ev changeEvent
-			if err := json.Unmarshal([]byte(msg.Payload), &ev); err != nil {
-				continue
-			}
-			var raw []byte
-			var doc map[string]any
-			if len(ev.Doc) > 0 {
-				if err := json.Unmarshal(ev.Doc, &doc); err == nil {
-					doc["_id"] = ev.ID
-					if enc, err := encodeCBOR(doc); err == nil {
-						raw = enc
-					}
+			} else if ok {
+				if err := fn(ids[i], raws[i]); err != nil {
+					return err
 				}
 			}
-			if len(scope) > 0 {
-				if doc == nil || !matchFilter(doc, scope) {
-					continue
-				}
-			}
-			if err := emit(ev.Op, ev.ID, raw); err != nil {
-				return err // consumer gone (e.g. client disconnected)
-			}
 		}
-	}
+		return nil
+	})
 }
 
-// ---- Hash scan/sample primitives (Redis HSCAN / HRANDFIELD, natively) --------
-
-// sample returns up to count random document ids (Redis HRANDFIELD). Unscoped it
-// is the real command; with an owner scope the population has to be filtered
-// first, so it falls back to a scan.
-func (b *kvBackend) sample(ctx context.Context, coll string, count int, scope M) ([]string, error) {
-	if count <= 0 {
-		count = 1
-	}
-	if len(scope) == 0 {
-		ids, err := b.rdb.HRandField(ctx, b.hashKey(coll), count).Result()
-		if err != nil && !isRedisNil(err) {
-			return nil, err
+// eachOf visits the given documents, as far as they exist and are in scope.
+func (b *kvBackend) eachOf(ctx context.Context, coll string, ids []string, s Scope, fn func(id, raw string) error) error {
+	for from := 0; from < len(ids); from += scanPage {
+		page := ids[from:min(from+scanPage, len(ids))]
+		docs, err := b.getMany(ctx, coll, page)
+		if err != nil {
+			return err
 		}
-		return ids, nil
-	}
-	ids, _, err := b.find(ctx, coll, scope, FindOpt{})
-	if err != nil {
-		return nil, err
-	}
-	if len(ids) > count {
-		ids = ids[:count]
-	}
-	return ids, nil
-}
-
-// scan paginates a Hash collection (Redis HSCAN). match is a Redis glob applied
-// to the document id by the server. The cursor is the server's own opaque
-// string, so — exactly as with real HSCAN — a page may come back short (or
-// empty) with a non-"0" cursor, and only cursor "0" means the iteration is done.
-// scope, when non-nil, filters the page by owner after it arrives.
-func (b *kvBackend) scan(ctx context.Context, coll, match string, cursor string, count int64, scope M) ([]string, [][]byte, string, error) {
-	if count <= 0 {
-		count = 10
-	}
-	if match == "" {
-		match = "*"
-	}
-	vals, next, err := b.rawHscan(ctx, b.hashKey(coll), cursor, match, count)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	type kv struct {
-		id  string
-		raw []byte
-	}
-	page := make([]kv, 0, len(vals)/2)
-	for i := 0; i+1 < len(vals); i += 2 {
-		page = append(page, kv{id: vals[i], raw: []byte(vals[i+1])})
-	}
-	sort.Slice(page, func(i, j int) bool { return page[i].id < page[j].id })
-
-	ids := make([]string, 0, len(page))
-	docs := make([][]byte, 0, len(page))
-	for _, e := range page {
-		if len(scope) > 0 {
-			doc, derr := decodeDoc(e.raw)
-			if derr != nil {
-				return nil, nil, "", derr
-			}
-			doc["_id"] = e.id
-			if !matchFilter(doc, scope) {
+		for i, raw := range docs {
+			if raw == nil {
 				continue
 			}
+			if ok, err := s.owns(*raw); err != nil {
+				return err
+			} else if ok {
+				if err := fn(page[i], *raw); err != nil {
+					return err
+				}
+			}
 		}
-		ids = append(ids, e.id)
-		docs = append(docs, e.raw)
-	}
-	return ids, docs, next, nil
-}
-
-// ---- owner index for the non-Hash collection types ---------------------------
-//
-// A native Redis list/set/zset has no document in which to store an owner, so
-// row isolation for those types is kept in a side hash. checkOwner is the read
-// guard; claimOwner is the write guard (first writer owns the key).
-
-// scopeOwner extracts the single (field, value) pair of an owner scope.
-func scopeOwner(scope M) (string, string, bool) {
-	for k, v := range scope {
-		if s, ok := v.(string); ok {
-			return k, s, true
-		}
-		return k, toStringValue(v), true
-	}
-	return "", "", false
-}
-
-func toStringValue(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	return strings.Trim(string(b), `"`)
-}
-
-// ---- ownership claims -------------------------------------------------------
-//
-// A claim is stored as "<owner>\x1f<unixMillis>". The timestamp exists because
-// reclaiming a claim whose data has vanished is necessary (Redis drops an
-// emptied list, a String key expires, a process crashes between claim and
-// write) but "the data is not there yet" is ALSO what a legitimate first write
-// looks like for the one round trip between claiming and writing. Taking over on
-// absence alone lets a second writer seize a claim that is merely in flight: the
-// first writer has already passed its check, so its data lands under the second
-// writer's ownership — the first loses its own row and the second can read it.
-//
-// So a claim is only reclaimable once it has been unbacked for longer than any
-// in-flight write could plausibly take.
-const claimGrace = 30 * time.Second
-
-const claimSep = "\x1f"
-
-func formatClaim(owner string) string {
-	return owner + claimSep + strconv.FormatInt(time.Now().UnixMilli(), 10)
-}
-
-// parseClaim splits a stored claim. A value with no timestamp is a claim written
-// by an older build; it is treated as arbitrarily old, which is right — it
-// cannot be in flight.
-func parseClaim(v string) (owner string, at time.Time) {
-	i := strings.Index(v, claimSep)
-	if i < 0 {
-		return v, time.Time{}
-	}
-	ms, err := strconv.ParseInt(v[i+len(claimSep):], 10, 64)
-	if err != nil {
-		return v[:i], time.Time{}
-	}
-	return v[:i], time.UnixMilli(ms)
-}
-
-// claimIsInFlight reports whether a claim is young enough that its write may
-// still be on the wire.
-func claimIsInFlight(at time.Time) bool {
-	return !at.IsZero() && time.Since(at) < claimGrace
-}
-
-// checkOwner reports whether key may be read/written under scope. An unowned key
-// is readable by anyone (it does not exist yet); a key owned by someone else is
-// not.
-// checkOwner distinguishes "not yours" from "the server did not answer".
-// The read paths translate ErrForbidden into an empty result, so an infrastructure
-// error arriving through the same return used to be reported to the client as
-// 200-with-nothing — a backend outage presented as deleted data, which caches then
-// store. Anything that is not an ownership decision is returned as itself.
-func (b *kvBackend) checkOwner(ctx context.Context, coll, key string, scope M) error {
-	if len(scope) == 0 {
-		return nil
-	}
-	_, want, ok := scopeOwner(scope)
-	if !ok {
-		return nil
-	}
-	got, err := b.rdb.HGet(ctx, b.ownerKey(coll), key).Result()
-	if isRedisNil(err) {
-		return nil // unclaimed
-	}
-	if err != nil {
-		return err
-	}
-	if owner, _ := parseClaim(got); owner != want {
-		return ErrForbidden
 	}
 	return nil
 }
 
-// claimOwner takes ownership of key for the caller, or fails if it is already
-// held by someone else. HSETNX makes the claim atomic.
-//
-// It also reclaims STALE claims. A claim outlives its data in three ordinary
-// ways: Redis drops a list/set/zset key the moment its last element is removed,
-// a String key can expire on its TTL, and a crash can land between the claim and
-// the write. Without this, the first user to touch a key name owns it forever —
-// everyone else gets a permanent 403 for a key that does not exist, and the
-// owner hash grows without bound. So when the holder differs and the underlying
-// key is gone, ownership transfers, under a WATCH so two racing claimants cannot
-// both win.
-func (b *kvBackend) claimOwner(ctx context.Context, coll, key string, scope M) error {
-	if len(scope) == 0 {
-		return nil
+// candidates visits every document in scope that filter could match. A filter that names
+// its ids is answered by HMGET; anything else has to look at everything in scope.
+func (b *kvBackend) candidates(ctx context.Context, coll string, filter M, s Scope, fn func(id, raw string) error) error {
+	if ids, ok := idsIn(filter); ok {
+		return b.eachOf(ctx, coll, ids, s, fn)
 	}
-	_, want, ok := scopeOwner(scope)
-	if !ok {
-		return nil
-	}
-	ok2, err := b.rdb.HSetNX(ctx, b.ownerKey(coll), key, formatClaim(want)).Result()
-	if err != nil {
-		return err
-	}
-	if ok2 {
-		return nil
-	}
-	got, err := b.rdb.HGet(ctx, b.ownerKey(coll), key).Result()
-	if err != nil && !isRedisNil(err) {
-		return err
-	}
-	owner, at := parseClaim(got)
-	if owner == want {
-		return nil
-	}
-	if claimIsInFlight(at) {
-		// young claim: its write may still be on the wire, so it is not stale
-		return ErrForbidden
-	}
-	return b.takeOverStaleClaim(ctx, coll, key, got, want)
+	return b.each(ctx, coll, s, fn)
 }
 
-// takeOverStaleClaim transfers a claim whose data no longer exists.
-func (b *kvBackend) takeOverStaleClaim(ctx context.Context, coll, key, holder, want string) error {
-	ok := b.rdb.Exists(ctx, b.memberKey(coll, key))
-	if n, err := ok.Result(); err != nil {
-		return err
-	} else if n > 0 {
-		return ErrForbidden // the holder's data is really there
-	}
-	txf := func(tx *redis.Tx) error {
-		// re-check under WATCH: the holder may have rewritten in the meantime
-		cur, err := tx.HGet(ctx, b.ownerKey(coll), key).Result()
-		if err != nil && !isRedisNil(err) {
-			return err
-		}
-		if err == nil {
-			curOwner, curAt := parseClaim(cur)
-			if cur != holder && curOwner != want {
-				return ErrForbidden
-			}
-			if curOwner != want && claimIsInFlight(curAt) {
-				return ErrForbidden
-			}
-		}
-		n, err := tx.Exists(ctx, b.memberKey(coll, key)).Result()
+// pages walks the whole documents hash. HSCAN may return an element more than once
+// while the server resizes the hash, so callers that count or collect deduplicate.
+func (b *kvBackend) pages(ctx context.Context, coll string, fn func(ids, raws []string) error) error {
+	for cursor := "0"; ; {
+		flat, next, err := b.scanCmd(ctx, "HSCAN", b.key.docs(coll), cursor, "COUNT", scanPage)
 		if err != nil {
 			return err
 		}
-		if n > 0 {
-			return ErrForbidden
+		ids, raws := make([]string, 0, len(flat)/2), make([]string, 0, len(flat)/2)
+		for i := 0; i+1 < len(flat); i += 2 {
+			ids, raws = append(ids, flat[i]), append(raws, flat[i+1])
 		}
-		_, err = tx.TxPipelined(ctx, func(p redis.Pipeliner) error {
-			p.HSet(ctx, b.ownerKey(coll), key, formatClaim(want))
+		if len(ids) > 0 {
+			if err := fn(ids, raws); err != nil {
+				return err
+			}
+		}
+		if cursor = next; cursor == "0" {
 			return nil
-		})
-		return err
-	}
-	return watchRetry(ctx, b.rdb, coll+":"+key, []string{b.ownerKey(coll), b.memberKey(coll, key)}, txf)
-}
-
-// releaseIfEmpty drops the ownership record when the entry key no longer exists.
-//
-// Redis deletes a list/set/zset key as soon as its last element goes, so every
-// path that can empty one has to call this — otherwise the claim outlives the
-// data and the owner hash grows forever. claimOwner can recover from a missed
-// call, but recovering is not a reason to leak.
-func (b *kvBackend) releaseIfEmpty(ctx context.Context, coll, key string, scope M) {
-	if len(scope) == 0 {
-		return
-	}
-	if n, err := b.rdb.Exists(ctx, b.memberKey(coll, key)).Result(); err == nil && n == 0 {
-		b.releaseOwner(ctx, coll, key)
-	}
-}
-
-// releaseOwner drops the ownership record for a deleted key.
-func (b *kvBackend) releaseOwner(ctx context.Context, coll string, keys ...string) {
-	if len(keys) == 0 {
-		return
-	}
-	_ = b.rdb.HDel(ctx, b.ownerKey(coll), keys...).Err()
-}
-
-// ownedKeys lists the entry keys of a non-Hash collection, filtered by scope.
-// It walks the keyspace with SCAN (never KEYS) so a large namespace stays
-// responsive.
-func (b *kvBackend) ownedKeys(ctx context.Context, coll, glob string, scope M) ([]string, error) {
-	pattern := b.memberPattern(coll, glob)
-	trim := b.prefix() + coll + ":"
-	var (
-		cursor = "0"
-		out    []string
-	)
-	for {
-		keys, next, err := b.rawScan(ctx, cursor, pattern, scanPage)
-		if err != nil {
-			return nil, err
 		}
-		for _, k := range keys {
-			if isReservedKey(k) {
-				continue
+	}
+}
+
+// scanCmd is one SCAN-family round trip. The cursor is the server's own opaque
+// string (on KVRocks it is an element name, not a number), so go-redis's typed
+// commands, which parse it as an integer, cannot be used.
+func (b *kvBackend) scanCmd(ctx context.Context, args ...any) ([]string, string, error) {
+	val, err := b.rdb.Do(ctx, args...).Slice()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(val) == 2 {
+		cursor, ok1 := val[0].(string)
+		raw, ok2 := val[1].([]any)
+		if ok1 && ok2 {
+			out := make([]string, len(raw))
+			for i, e := range raw {
+				out[i], _ = e.(string)
 			}
-			out = append(out, strings.TrimPrefix(k, trim))
+			return out, cursor, nil
+		}
+	}
+	return nil, "", fmt.Errorf("dopdb: %v answered an unexpected shape", args[0])
+}
+
+// eachKey walks the keyspace with SCAN; fn returning false stops it.
+func (b *kvBackend) eachKey(ctx context.Context, pattern string, fn func(keys []string) bool) error {
+	for cursor := "0"; ; {
+		keys, next, err := b.scanCmd(ctx, "SCAN", cursor, "MATCH", pattern, "COUNT", scanPage)
+		if err != nil {
+			return err
+		}
+		if !fn(keys) || next == "0" {
+			return nil
 		}
 		cursor = next
-		if cursor == "0" {
-			break
-		}
 	}
-	sort.Strings(out)
-	if len(scope) == 0 {
-		return out, nil
-	}
-	_, want, ok := scopeOwner(scope)
-	if !ok {
-		return out, nil
-	}
-	owners, err := b.rdb.HGetAll(ctx, b.ownerKey(coll)).Result()
+}
+
+// scanKeys collects the keys matching a pattern, sorted and distinct.
+func (b *kvBackend) scanKeys(ctx context.Context, pattern string) ([]string, error) {
+	var out []string
+	err := b.eachKey(ctx, pattern, func(keys []string) bool { out = append(out, keys...); return true })
+	slices.Sort(out)
+	return slices.Compact(out), err
+}
+
+// sample returns up to count distinct random ids in scope (HRANDFIELD).
+func (b *kvBackend) sample(ctx context.Context, coll string, count int, s Scope) ([]string, error) {
+	set, indexed, err := b.owned(ctx, coll, s)
 	if err != nil {
 		return nil, err
 	}
-	kept := out[:0]
-	for _, k := range out {
-		raw, held := owners[k]
-		if !held {
-			kept = append(kept, k)
-			continue
-		}
-		if owner, _ := parseClaim(raw); owner == want {
-			kept = append(kept, k)
+	var ids []string
+	switch {
+	case indexed:
+		ids, err = b.rdb.SRandMemberN(ctx, set, int64(count)).Result()
+	case !s.On():
+		ids, err = b.rdb.HRandField(ctx, b.key.docs(coll), count).Result()
+	default:
+		if ids, err = b.ids(ctx, coll, s); err == nil {
+			rand.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+			ids = ids[:min(count, len(ids))]
 		}
 	}
-	return kept, nil
+	if isRedisNil(err) {
+		err = nil
+	}
+	return ids, err
+}
+
+// scan is one HSCAN page. The cursor belongs to the server: pass "0" to start, stop
+// when "0" comes back; a page may be short or empty before that.
+func (b *kvBackend) scan(ctx context.Context, coll, match, cursor string, count int64, s Scope) (ids, raws []string, next string, err error) {
+	set, indexed, err := b.owned(ctx, coll, s)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if match == "" {
+		match = "*"
+	}
+	if indexed {
+		if ids, next, err = b.scanCmd(ctx, "SSCAN", set, cursor, "MATCH", match, "COUNT", count); err != nil {
+			return nil, nil, "", err
+		}
+		docs, err := b.getMany(ctx, coll, ids)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		all := ids
+		ids = make([]string, 0, len(all))
+		for i, d := range docs {
+			if d == nil {
+				continue
+			}
+			if ok, err := s.owns(*d); err != nil {
+				return nil, nil, "", err
+			} else if ok {
+				ids, raws = append(ids, all[i]), append(raws, *d)
+			}
+		}
+		return ids, raws, next, nil
+	}
+	flat, next, err := b.scanCmd(ctx, "HSCAN", b.key.docs(coll), cursor, "MATCH", match, "COUNT", count)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	for i := 0; i+1 < len(flat); i += 2 {
+		if ok, err := s.owns(flat[i+1]); err != nil {
+			return nil, nil, "", err
+		} else if ok {
+			ids, raws = append(ids, flat[i]), append(raws, flat[i+1])
+		}
+	}
+	return ids, raws, next, nil
+}
+
+// find is FIND: match, order, page, and optionally project.
+func (b *kvBackend) find(ctx context.Context, coll string, filter M, opt FindOpt, s Scope) ([]row, error) {
+	order := rowOrder{keys: effectiveSortKeys(opt)}
+
+	// "The next page of ids" needs no document but the ones it returns.
+	if len(filter) == 0 && len(order.keys) == 0 && opt.Limit > 0 {
+		ids, err := b.ids(ctx, coll, s)
+		if err != nil {
+			return nil, err
+		}
+		ids = ids[min(max(opt.Skip, 0), int64(len(ids))):]
+		ids = ids[:min(opt.Limit, int64(len(ids)))]
+		docs, err := b.getMany(ctx, coll, ids)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]row, 0, len(ids))
+		for i, d := range docs {
+			if d == nil {
+				continue // deleted since the ids were listed
+			}
+			if ok, err := s.owns(*d); err != nil {
+				return nil, err
+			} else if ok {
+				rows = append(rows, row{id: ids[i], raw: *d})
+			}
+		}
+		return project(rows, opt.Projection)
+	}
+
+	want := filterFields(filter, order.keys)
+	keep := newKeeper(retainCap(opt), order)
+	var doc map[string]any // reused until a kept row needs it for sorting
+	err := b.candidates(ctx, coll, filter, s, func(id, raw string) (err error) {
+		if doc == nil {
+			doc = make(map[string]any, len(want)+1)
+		}
+		doc, err = pickInto(doc, raw, want)
+		if err != nil {
+			return fmt.Errorf("dopdb: %s[%s]: %w", coll, id, err)
+		}
+		doc["_id"] = id
+		if matchFilter(doc, filter) {
+			r := row{id: id, raw: raw}
+			if len(order.keys) > 0 {
+				r.doc, doc = doc, nil
+			}
+			keep.push(r)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return project(pageOf(keep.sorted(), opt), opt.Projection)
+}
+
+// countFilter counts the documents in scope that match.
+func (b *kvBackend) countFilter(ctx context.Context, coll string, filter M, s Scope) (int64, error) {
+	if len(filter) == 0 {
+		return b.count(ctx, coll, s) // one HLEN or SCARD, not a scan
+	}
+	want := filterFields(filter, nil)
+	hits := map[string]struct{}{}
+	doc := make(map[string]any, len(want)+1)
+	err := b.candidates(ctx, coll, filter, s, func(id, raw string) (err error) {
+		doc, err = pickInto(doc, raw, want)
+		if err != nil {
+			return fmt.Errorf("dopdb: %s[%s]: %w", coll, id, err)
+		}
+		doc["_id"] = id
+		if matchFilter(doc, filter) {
+			hits[id] = struct{}{}
+		}
+		return nil
+	})
+	return int64(len(hits)), err
 }

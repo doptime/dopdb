@@ -10,15 +10,17 @@ npm install @kequnyang/dopdb
 npm install ioredis
 ```
 
-> Requires Node ≥ 20 (ESM). `ioredis` is an **optional** peer dependency — only `dopdb/server` needs it; `dopdb` and `dopdb/client` are browser-safe. (`cbor-x`, the storage codec, ships as a normal dependency and is imported only from the server entry.)
+> Node 20 or later (ESM). `ioredis` is an optional peer dependency: only `@kequnyang/dopdb/server` needs it. The package itself has no dependencies.
+
+> **From 0.2**: the key layout changed and data has to be copied. See [UPGRADE-0.3](https://github.com/doptime/dopdb/blob/main/docs/UPGRADE-0.3.md).
 
 ## Entry points
 
 | Import | For | Pulls in |
 |---|---|---|
-| `dopdb` | the shared schema (`collection`, `f`, permission constants) | no node builtins, no redis client — browser-safe |
-| `dopdb/client` | the browser `fetch` client | no node builtins, no redis client |
-| `dopdb/server` | the Node + KVRocks server (`serve`, `createNextHandler`, `serverDb`, `defineApi`) | `ioredis` |
+| `@kequnyang/dopdb` | the shared schema (`collection`, `f`, permission constants) | no node builtins, no redis client — browser-safe |
+| `@kequnyang/dopdb/client` | the browser `fetch` client | no node builtins, no redis client |
+| `@kequnyang/dopdb/server` | the Node + KVRocks server (`serve`, `createNextHandler`, `serverDb`, `defineApi`) | `ioredis` |
 
 ## One schema, everywhere
 
@@ -49,8 +51,8 @@ const db = clientDb(schema, {
   getToken: () => localStorage.token,
 });
 
-await db.notes.hset("@uuid", { text: "buy milk" }); // create — "@uuid" => the server generates the id
-const mine = await db.notes.hgetall();               // only ever returns my own notes
+const id = await db.notes.hset("@uuid", { text: "buy milk" }); // the server makes the id
+const mine = await db.notes.hgetall();                          // only my own notes
 await db.notes.hdel(id);
 ```
 
@@ -78,12 +80,12 @@ This takes over `/api/hget/notes`, `/api/find/...`, `/api/<fn>`, watch (SSE), et
 ### Standalone Node
 
 ```ts
-import { serve, serverDb } from "@kequnyang/dopdb/server";
+import { serve } from "@kequnyang/dopdb/server";
 const srv = await serve({ schema, kvrocks: { uri, namespace: "appdb" }, jwtSecret, port: 8080 });
 
 // trusted, in-process reads/writes (no scope/JWT):
 const db = srv.db;   // the trusted, typed server-side db
-await db.notes.hset("u1", { text: "hi" });
+await db.notes.hset("n1", { owner: "u1", text: "hi" });
 ```
 
 ## What you get
@@ -92,27 +94,32 @@ await db.notes.hset("u1", { text: "hi" });
 - **One set of types front-and-back**: change a field and both sides move together (a compile error, not a runtime surprise).
 - **Multi-tenancy by default**: `@`-binding + `.ownerScope()` mean each user only ever sees their own rows, and the client can't widen it.
 - **Permissions in one line**: `.httpOn(flags)` exposes + authorizes a collection (off by default); `Perm` constants are exported (as `BigInt`) and bit-compatible with the Go engine.
-- **Redis data structures, natively**: Hash is one Redis hash per collection; String / List / Set / ZSet are the real Redis types, so their commands are single atomic commands. Values are stored as CBOR. Every command is verified to behave identically across the Go and TypeScript engines.
+- **Redis data structures, natively**, with typed methods for each kind:
 
-| Type | Commands |
-|---|---|
-| Hash | HGet/HSet/HSetNX/HDel/HExists/HGetAll/HKeys/HVals/HLen/HIncrBy/HIncrByFloat/HMSet/HMGet/HScan/HScanNoValues/HRandField |
-| String | STRGET/STRSET/STRSETALL/STRGETALL/STRDEL (+ TTL) |
-| List | LPUSH/RPUSH/LPOP/RPOP/LRANGE/LLEN/LINDEX/LSET/LREM/LTRIM/LINSERTBEFORE/LINSERTAFTER |
-| Set | SADD/SREM/SMEMBERS/SISMEMBER/SCARD |
-| ZSet | ZADD/ZREM/ZSCORE/ZCARD/ZCOUNT/ZINCRBY/ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZREVRANGEBYSCORE/ZRANK/ZREVRANK/ZPOPMIN/ZPOPMAX/ZREMRANGEBYRANK/ZREMRANGEBYSCORE |
+  ```ts
+  import { strings, lists, sets, zsets, f } from "@kequnyang/dopdb";
+  const schema = {
+    inbox: lists(f.string()).named("inbox").scopedBy("@uid").httpOn(), // a private list per user
+    board: zsets().named("board").httpOn(),
+  };
+  await db.inbox.lpush("todo", "write", "test");
+  await db.board.zincrby("weekly", "ann", 5);
+  ```
+- **Queries**: `find({ age: { $gte: 18 } }, { sort: { name: 1 }, limit: 20 })`, or `sql("SELECT …")`.
+- **Live updates**: `watch` streams changes over SSE.
 
-Blocking ops (`BLPOP`/`BRPOP`/`BRPOPLPUSH`) are intentionally not implemented; use `watch` for subscriptions.
+### Know before you design
 
-### What KVRocks does not give you
+- **A filter on content is a scan**: of the caller's documents under an owner scope, of the whole collection otherwise. Filters on `_id` go straight to the document.
+- **`unique` is the only index.** It is enforced atomically (409).
+- **Documents do not expire one by one.** Entries of `strings()` do.
+- **`watch` does not replay.** Re-read in `onReconnect`.
 
-- **`find` scans.** No server-side query language: `find`/`count`/`findone` walk the collection and filter in-process. The filter dialect is unchanged; the cost is O(collection), not O(result). The same query is also reachable as SQL — `db.Users.sql("SELECT * FROM users WHERE age >= 18 ORDER BY name LIMIT 20")` — read-only and Hash-only.
-- **Only `unique` indexes.** Enforced by dopdb itself (violation → 409). `.asc()`/`.desc()`/`.text()` declarations are inert, and `.ttl(...)` on a Hash field cannot be honoured at all — a Hash collection is one Redis key. Per-key TTL is native for the String family.
-- **`watch` cannot replay.** Events come from dopdb's own pub/sub channel — no replica set or server configuration needed — but there is no resume token, a reconnect starts fresh, and only writes made through dopdb are seen.
+The full guide: [docs/04-typescript.md](https://github.com/doptime/dopdb/blob/main/docs/04-typescript.md).
 
-## Security model (brief)
+## Security model
 
-Keys are always strings (JS loses precision on large integers). The framework strips any `@`-prefixed key the client sends and injects the verified context, so identity/ownership can't be forged. `find` filters and sort/projection reject `$`-operator injection. JWT is HS256 or RS256 (`none` rejected). A collection that hasn't called `.httpOn()` returns 403 for its data commands.
+A collection answers nothing until `.httpOn()` says which commands it takes. Fields bound to a claim are filled from the verified token (HS256 or RS256), whatever the client sends. Filters go through an allowlist, and `$regex` runs in linear time. Ids are strings: JavaScript rounds large integers.
 
 ## License
 

@@ -73,6 +73,14 @@ func setupConformance(t *testing.T) *tsConformance {
 	dopdb.NewSet[string](dopdb.WithCollection("setvals")).HttpOn()           // Set family (S*), non-scoped
 	dopdb.NewList[string, string](dopdb.WithCollection("listvals")).HttpOn() // List family (L*/R*), non-scoped
 	dopdb.NewZSet[string](dopdb.WithCollection("zsetvals")).HttpOn()         // ZSet family (Z*), non-scoped
+	dopdb.NewString[string](dopdb.WithCollection("mystrs")).HttpOn()         // ... and per caller
+	dopdb.NewList[string, any](dopdb.WithCollection("mylists")).HttpOn()
+	dopdb.SetOwnerScope("mystrs", "uid", "uid")
+	dopdb.SetOwnerScope("mylists", "uid", "uid")
+	dopdb.New[string, confRich](dopdb.WithCollection("rich")).HttpOn()
+	// The Go server can also reach the TypeScript server's namespace, as ?ds=ts, so the
+	// tests can write with one engine and read with the other.
+	ds.Add("ts", cl, tsNS)
 	dopdb.SetOwnerScope("notes", "owner", "uid")
 	perms := NewPermissions()
 	for _, c := range []string{
@@ -368,8 +376,8 @@ func TestConformanceCrossTenantPerKey(t *testing.T) {
 		if st, body := httpCall(t, base, "GET", "/api/hget/notes?f=xr1", tokA, ""); st != 200 || bodyField(t, body, "text") != "alice's" {
 			t.Errorf("survive %s: alice's doc damaged (status=%d)", base, st)
 		}
-		// Multi-key hdel is sequential: keys before the unowned one ARE
-		// deleted, then the 403 aborts the rest. Both engines, same shape.
+		// A multi-key hdel is all or nothing: one unowned key refuses the call and
+		// nothing is deleted. (v0.2 deleted the keys before it and then said 403.)
 		if st, _ := httpCall(t, base, "POST", "/api/hset/notes?f=xr_mine", tokA, `{"text":"mine"}`); st != 200 {
 			t.Fatalf("seed xr_mine %s: status=%d", base, st)
 		}
@@ -379,8 +387,8 @@ func TestConformanceCrossTenantPerKey(t *testing.T) {
 		if st, _ := httpCall(t, base, "POST", "/api/hdel/notes?f=xr_mine&f=xr_bob", tokA, ""); st != 403 {
 			t.Errorf("partial hdel %s: status=%d want 403", base, st)
 		}
-		if st, _ := httpCall(t, base, "GET", "/api/hget/notes?f=xr_mine", tokA, ""); st != 404 {
-			t.Errorf("partial hdel %s: xr_mine should be deleted before the 403 (hget status=%d)", base, st)
+		if st, _ := httpCall(t, base, "GET", "/api/hget/notes?f=xr_mine", tokA, ""); st != 200 {
+			t.Errorf("partial hdel %s: xr_mine must survive the 403 (hget status=%d)", base, st)
 		}
 		if st, _ := httpCall(t, base, "GET", "/api/hget/notes?f=xr_bob", tokB, ""); st != 200 {
 			t.Errorf("partial hdel %s: bob's doc must be intact (hget status=%d)", base, st)
@@ -1261,51 +1269,17 @@ func TestConformanceHashReadShapes(t *testing.T) {
 	same("findone miss", "POST", "/api/findone/items", `{"label":"nobody"}`)
 }
 
-// A hash command against a String/List/Set/ZSet collection.
-//
-// This is a STRUCTURAL difference between the engines, not drift, and it is
-// pinned here rather than papered over. In Go a collection has a type —
-// NewList/NewSet/... produce different Go types — so the dispatcher knows the
-// command does not apply and refuses it. In TypeScript every collection is
-// `collection()`; the key layout is chosen by the command, so there is nothing
-// to check against, and a hash command simply reads the (empty) hash key beside
-// the list's own keys.
-//
-// What was fixed is the Go side, which dereferenced a nil accessor and panicked
-// once per request — reachable by anyone, because the default HttpOn() bitmask
-// grants every command including the ones a collection cannot serve. Aligning
-// the two would mean giving TypeScript collections a declared kind, which is an
-// API change rather than a bug fix; it is written up in docs/04-typescript.md.
-func TestConformanceHashCommandOnNonHashCollection(t *testing.T) {
+// A command against a collection of another kind is 404 on both engines. (v0.2's
+// TypeScript collections had no kind, so there it answered 200 with nothing in it.)
+func TestConformanceWrongKind(t *testing.T) {
 	c := setupConformance(t)
 	defer c.close()
-	tok := tokenFor(t, "alice")
-
-	for _, cmd := range []string{"hgetall", "hkeys", "hlen"} {
-		// Go: refused, and above all NOT a panic
-		gs, _ := httpCall(t, c.goBase, "GET", "/api/"+cmd+"/listvals", tok, "")
+	for _, path := range []string{"/api/hgetall/listvals", "/api/hlen/strvals", "/api/llen/rich?f=x", "/api/smembers/zsetvals?f=x", "/api/watch/listvals"} {
+		gs, gb := httpCall(t, c.goBase, "GET", path, "", "")
+		ts, tb := httpCall(t, c.tsBase, "GET", path, "", "")
+		assertSame(t, path, gs, gb, ts, tb)
 		if gs != 404 {
-			t.Errorf("Go %s on a list collection = %d, want 404", cmd, gs)
-		}
-		// TS: answers from the empty hash key; the point is that it is empty and
-		// does not touch the list's data
-		ts, tb := httpCall(t, c.tsBase, "GET", "/api/"+cmd+"/listvals", tok, "")
-		if ts != 200 {
-			t.Errorf("TS %s on a list collection = %d, want 200 (see the comment above)", cmd, ts)
-		}
-		switch v := tb.(type) {
-		case map[string]any:
-			if cmd == "hlen" {
-				if n, _ := v["len"].(float64); n != 0 {
-					t.Errorf("TS hlen on a list collection = %v, want 0", v["len"])
-				}
-			} else if len(v) != 0 {
-				t.Errorf("TS %s on a list collection returned data: %v", cmd, v)
-			}
-		case []any:
-			if len(v) != 0 {
-				t.Errorf("TS %s on a list collection returned data: %v", cmd, v)
-			}
+			t.Errorf("%s = %d want 404", path, gs)
 		}
 	}
 }

@@ -1,0 +1,45 @@
+{
+  "doc": {
+    "_id": "k1", "name": "Ada", "age": 30, "score": 4.5, "zero": 0, "ok": true, "none": null, "text": "line one\nline two",
+    "tags": ["red", "blue"], "nums": [1, 5, 9], "addr": { "city": "Paris", "geo": { "lat": 48 } },
+    "items": [{ "n": "a", "q": 2 }, { "n": "b", "q": 5 }], "at": { "$date": "2026-05-01T00:00:00Z" }, "big": 9007199254740991, "cn": "汉字😀"
+  },
+  "match": [
+    [{}, true],
+    [{ "name": "Ada" }, true], [{ "name": "ada" }, false], [{ "name": { "$eq": "Ada" } }, true], [{ "name": { "$ne": "Bob" } }, true],
+    [{ "_id": "k1" }, true], [{ "_id": { "$in": ["k0", "k1"] } }, true],
+    [{ "age": 30.0 }, true], [{ "age": { "$gt": 29, "$lt": 31 } }, true], [{ "age": { "$gte": 31 } }, false], [{ "score": { "$lte": 4.5 } }, true],
+    [{ "age": { "$gt": "2" } }, false], [{ "name": { "$gt": 5 } }, false], [{ "ok": { "$gt": 0 } }, false], [{ "none": { "$lt": 1 } }, false], [{ "none": { "$lte": null } }, true],
+    [{ "nope": null }, true], [{ "none": null }, true], [{ "zero": null }, false], [{ "nope": { "$gt": 1 } }, false], [{ "nope": { "$ne": 1 } }, true],
+    [{ "tags": "blue" }, true], [{ "tags": ["red", "blue"] }, true], [{ "tags": ["blue", "red"] }, false], [{ "nums": { "$gt": 8 } }, true],
+    [{ "tags": { "$all": ["blue", "red"] } }, true], [{ "tags": { "$size": 2 } }, true], [{ "tags": { "$nin": ["green"] } }, true],
+    [{ "addr.city": "Paris" }, true], [{ "addr.geo.lat": { "$gt": 40 } }, true], [{ "addr": { "city": "Paris", "geo": { "lat": 48 } } }, true], [{ "addr": { "city": "Paris" } }, false],
+    [{ "items.n": "b" }, true], [{ "items": { "$elemMatch": { "n": "b", "q": { "$gt": 4 } } } }, true], [{ "items": { "$elemMatch": { "n": "a", "q": { "$gt": 4 } } } }, false],
+    [{ "nums": { "$elemMatch": { "$gt": 4, "$lt": 6 } } }, true],
+    [{ "nope": { "$exists": false } }, true], [{ "none": { "$exists": true } }, true],
+    [{ "age": { "$type": "number" } }, true], [{ "at": { "$type": "date" } }, true], [{ "none": { "$type": "null" } }, true], [{ "addr": { "$type": "object" } }, true],
+    [{ "age": { "$mod": [7, 2] } }, true], [{ "age": { "$mod": [4.9, 2] } }, true], [{ "name": { "$mod": [2, 0] } }, false],
+    [{ "$or": [{ "age": 1 }, { "name": "Ada" }] }, true], [{ "$and": [{ "age": 30 }, { "name": "Bob" }] }, false], [{ "$nor": [{ "age": 1 }] }, true], [{ "$or": [] }, false],
+    [{ "age": { "$not": { "$gt": 40 } } }, true],
+    [{ "at": { "$gte": "2026-01-01T00:00:00Z" } }, true], [{ "at": { "$gte": "2026-06-01T00:00:00Z" } }, false], [{ "at": { "$lt": "2026-05-02" } }, true],
+    [{ "at": "2026-05-01T08:00:00+08:00" }, true], [{ "at": { "$gt": "yesterday" } }, false], [{ "at": { "$in": ["2026-05-01"] } }, true],
+    [{ "name": { "$regex": "^A" } }, true], [{ "name": { "$regex": "^a" } }, false], [{ "name": { "$regex": "^a", "$options": "i" } }, true], [{ "age": { "$regex": "3" } }, false],
+    [{ "tags": { "$regex": "^bl" } }, true], [{ "text": { "$regex": "one.line" } }, false], [{ "text": { "$regex": "one.line", "$options": "s" } }, true],
+    [{ "text": { "$regex": "^line two$" } }, false], [{ "text": { "$regex": "^line two$", "$options": "m" } }, true],
+    [{ "name": { "$regex": "" } }, true], [{ "name": { "$regex": "d" } }, true], [{ "name": { "$regex": "a$" } }, true], [{ "name": { "$regex": "^Ada$" } }, true],
+    [{ "name": { "$regex": "^(A|B)d[a-c]$" } }, true], [{ "name": { "$regex": "^\\w{3}$" } }, true], [{ "name": { "$regex": "^\\w{4,}$" } }, false], [{ "name": { "$regex": "\\bAda\\b" } }, true],
+    [{ "name": { "$regex": "(?i)^ADA$" } }, true], [{ "name": { "$regex": "^A(?:d+)a?$" } }, true], [{ "name": { "$regex": "[^A-Z]da" } }, false], [{ "name": { "$regex": "x*" } }, true],
+    [{ "cn": { "$regex": "^汉." } }, true], [{ "cn": { "$regex": "^..{1}.$" } }, true], [{ "cn": { "$regex": "\\p{Han}{2}" } }, true], [{ "name": { "$regex": "^[[:alpha:]]+$" } }, true],
+    [{ "name": { "$regex": "a{,2}" } }, false], [{ "name": { "$regex": "\\x41da" } }, true],
+    [{ "text": { "$regex": "two\\z" } }, true], [{ "text": { "$regex": "one$" } }, false],
+    [{ "big": 9007199254740991 }, true], [{ "big": { "$gt": 9007199254740990 } }, true]
+  ],
+  "refused": [
+    { "$where": "1" }, { "a": { "$where": "1" } }, { "$expr": {} }, { "a": { "$weird": 1 } }, { "a$b": 1 },
+    { "a": { "$in": 3 } }, { "a": { "$exists": 1 } }, { "a": { "$size": "2" } }, { "a": { "$type": "stringy" } }, { "a": { "$type": 2 } },
+    { "a": { "$mod": [0, 1] } }, { "a": { "$mod": [0.5, 0] } }, { "a": { "$mod": [2] } }, { "$or": { "a": 1 } }, { "$and": [1] },
+    { "a": { "$not": 5 } }, { "a": { "$elemMatch": 5 } }, { "a": { "$options": "i" } }, { "a": { "$regex": "x", "$options": "g" } },
+    { "a": { "$regex": 5 } }, { "a": { "$regex": "(" } }, { "a": { "$regex": "a**" } }, { "a": { "$regex": "[z-a]" } }, { "a": { "$regex": "(?=x)" } }, { "a": { "$regex": "(a)\\1" } }, { "a": { "$regex": "a{2,1}" } }, { "a": { "$regex": "*a" } }, { "a": { "$regex": "a{1001}" } }
+  ],
+  "ascending": [null, -5, 0, 1.5, 2, "", "A", "a", "aa", "é", "！", "😀", false, true]
+}

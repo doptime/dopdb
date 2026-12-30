@@ -9,7 +9,7 @@
 // "DOPDB_TS_READY <port>" once listening, then blocks until killed.
 
 import { serve } from "../src/server.js";
-import { collection, f, All } from "../src/schema.js";
+import { collection, f, All, lists, sets, strings, zsets } from "../src/schema.js";
 
 // Schema mirrors httpserve/conformance_test.go:
 //   notes  — owner-scoped, owner field bound to @uid
@@ -27,26 +27,26 @@ const schema = {
     _id: f.string(),
     label: f.string(),
   }).named("items").httpOn(All),
-  // String family (STR*): a native Redis string per key, non-scoped.
-  Strs: collection({
+  // One collection per native Redis type, unscoped ...
+  Strs: strings().named("strvals").httpOn(All),
+  Setvals: sets().named("setvals").httpOn(All),
+  Listvals: lists().named("listvals").httpOn(All),
+  Zsetvals: zsets().named("zsetvals").httpOn(All),
+  // ... and per caller.
+  MyStrs: strings().named("mystrs").scopedBy("@uid").httpOn(All),
+  MyLists: lists().named("mylists").scopedBy("@uid").httpOn(All),
+  // Every kind of value a document can hold, plus a unique index. Mirrors confRich.
+  Rich: collection({
     _id: f.string(),
-    v: f.string(),
-  }).named("strvals").httpOn(All),
-  // Set family (S*): a native Redis set per key, non-scoped.
-  Setvals: collection({
-    _id: f.string(),
-    members: f.string(), // array via wire; not schema-validated for S*
-  }).named("setvals").httpOn(All),
-  // List family (L*/R*): a native Redis list per key, non-scoped.
-  Listvals: collection({
-    _id: f.string(),
-    items: f.string(), // array via wire
-  }).named("listvals").httpOn(All),
-  // ZSet family (Z*): a native Redis sorted set per key, non-scoped.
-  Zsetvals: collection({
-    _id: f.string(),
-    members: f.string(), // array via wire
-  }).named("zsetvals").httpOn(All),
+    s: f.string().optional(),
+    n: f.int().optional(),
+    f: f.number().optional(),
+    b: f.bool().optional(),
+    at: f.date().optional(),
+    tags: f.array(f.string()).optional(),
+    sub: f.any().optional(),
+    code: f.string().unique().optional(),
+  }).named("rich").httpOn(All),
 };
 
 async function main(): Promise<void> {

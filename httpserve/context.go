@@ -1,6 +1,7 @@
 package httpserve
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -8,22 +9,25 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/doptime/dopdb"
 )
 
-// ReqCtx is the parsed, authenticated context of one data/API request. It is the
-// dopdb analogue of doptime's DoptimeReqCtx.
+// ReqCtx is the parsed, authenticated context of one request.
 type ReqCtx struct {
-	Cmd    string   // upper-cased command, e.g. "HGET"; "API" for api calls
-	Coll   string   // collection name (the URL key part, @-resolved)
-	Fields []string // ?f= values, @-resolved; Field() is the first
-	DB     string   // ?ds= datasource/database selector ("default" if absent)
+	IsAPI  bool     // /api/<name> rather than /api/<cmd>/<coll>
+	Cmd    string   // the command as sent; "API" for api calls
+	Coll   string   // collection name, or the endpoint name
+	Fields []string // ?f= values
+	DB     string   // ?ds=; "" is the collection's own datasource
 
 	Queries url.Values
-	Params  map[string]any // merged query+header+@-context, fed to writes
+	Params  map[string]any // api calls: query + body + "@" context
 	Claims  Claims
-	Body    []byte // raw request body (interpreted per-command)
+	Body    []byte
 }
 
 // Field returns the first ?f= value (the document key for per-key commands).
@@ -46,220 +50,182 @@ func NewServer(jwtSecret string) *Server {
 	return &Server{JWTSecret: jwtSecret, cache: newTokenCache(10000)}
 }
 
-// parse builds a ReqCtx from an HTTP request: it splits CMD-KEY, reads fields
-// and datasource, verifies the JWT, performs @-substitution, and assembles the
-// param map with forged @-params stripped and server @-context injected.
-func (s *Server) parse(r *http.Request) (*ReqCtx, int, error) {
-	c := &ReqCtx{Claims: Claims{}, Params: map[string]any{}}
-
-	pathStr := r.URL.Path
-	if r.URL.RawPath != "" {
-		pathStr = r.URL.RawPath
-	}
-	pathStr = strings.TrimRight(pathStr, "/")
-
-	// Everything is routed under /api/:
-	//   data command:  /api/<cmd>/<coll>   (two segments; cmd ∈ the closed verb set)
-	//   api call:      /api/<name>         (one segment)
-	// The datasource is a query parameter (?ds=), never a path segment.
-	idx := strings.Index(pathStr, "/api/")
-	if idx < 0 {
-		return nil, http.StatusBadRequest, errors.New("url must be /api/<cmd>/<coll> (data) or /api/<name> (api)")
-	}
-	rest := strings.Trim(pathStr[idx+len("/api/"):], "/")
-	if rest == "" {
-		return nil, http.StatusBadRequest, errors.New("url missing command/collection or api name")
+// parse reads the route, verifies the token, and reads the body — in that order, so an
+// invalid token is refused before its megabyte is.
+//
+//	data command:  /api/<cmd>/<coll>
+//	api call:      /api/<name>
+func (s *Server) parse(r *http.Request) (*ReqCtx, error) {
+	bad := func(msg string) error { return &httpError{http.StatusBadRequest, "validation", msg} }
+	_, rest, found := strings.Cut(r.URL.EscapedPath(), "/api/")
+	rest = strings.Trim(rest, "/")
+	if !found || rest == "" {
+		return nil, bad("url must be /api/<cmd>/<coll> (data) or /api/<name> (api)")
 	}
 	parts := strings.Split(rest, "/")
-	for i := range parts {
-		if dec, derr := url.QueryUnescape(parts[i]); derr == nil {
-			parts[i] = dec
+	for i, p := range parts {
+		// PathUnescape, not QueryUnescape: in a path "+" is a plus sign.
+		dec, err := url.PathUnescape(p)
+		if err != nil || dec == "" {
+			return nil, bad("malformed path")
 		}
+		parts[i] = dec
 	}
-	if len(parts) >= 2 {
-		c.Cmd = strings.ToUpper(parts[0]) // data command
-		c.Coll = parts[1]
-	} else {
-		c.Cmd = "API" // function endpoint
-		c.Coll = parts[0]
+	c := &ReqCtx{Claims: Claims{}, Queries: r.URL.Query()}
+	switch len(parts) {
+	case 1:
+		c.IsAPI, c.Cmd, c.Coll = true, "API", parts[0]
+	case 2:
+		c.Cmd, c.Coll = parts[0], parts[1]
+	default:
+		return nil, bad("url has too many segments")
 	}
-	if c.Cmd == "" || c.Coll == "" {
-		return nil, http.StatusBadRequest, errors.New("url missing command or collection")
-	}
-
-	var err error
-
-	c.Queries = r.URL.Query()
 	c.Fields = c.Queries["f"]
 	c.DB = c.Queries.Get("ds")
-	if c.DB == "" {
-		c.DB = "default"
+	if err := s.parseJWT(r, c); err != nil {
+		// One message for every reason: telling "bad signature" from "expired" from
+		// "no secret configured" only helps someone probing the deployment.
+		return nil, &httpError{http.StatusUnauthorized, "unauthorized", "invalid token"}
 	}
-	body, berr := io.ReadAll(r.Body)
-	if berr != nil {
-		// Over the MaxBytesReader ceiling set in ServeHTTP, or a transport read
-		// error. Either way, do not proceed with a truncated body.
-		return nil, http.StatusRequestEntityTooLarge, berr
-	}
-	c.Body = body
-
-	// Verify JWT (if present) before any @-substitution.
-	if status, err := s.parseJWT(r, c); err != nil {
-		return nil, status, err
-	}
-
-	// @-substitution in collection name and fields (from JWT claims / uuid / nanoid).
-	if c.Coll, err = c.replaceTags(c.Coll); err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
-	for i, f := range c.Fields {
-		if c.Fields[i], err = c.replaceTags(f); err != nil {
-			return nil, http.StatusInternalServerError, err
+	var err error
+	if c.Body, err = io.ReadAll(r.Body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return nil, err
 		}
+		return nil, bad("could not read the request body")
 	}
-
-	s.buildParams(r, c)
-	return c, http.StatusOK, nil
+	return c, nil
 }
 
-func (s *Server) parseJWT(r *http.Request, c *ReqCtx) (int, error) {
-	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+func (s *Server) parseJWT(r *http.Request, c *ReqCtx) error {
+	tok := r.Header.Get("Authorization")
+	if len(tok) >= 7 && strings.EqualFold(tok[:7], "Bearer ") {
+		tok = strings.TrimSpace(tok[7:])
+	}
 	if tok == "" {
-		return http.StatusOK, nil // anonymous; downstream policy decides
+		return nil // anonymous; downstream policy decides
 	}
 	if claims, ok := s.cache.get(tok); ok {
-		if err := checkExp(claims); err != nil {
-			return http.StatusUnauthorized, err
-		}
 		c.Claims = claims
-		return http.StatusOK, nil
+		return checkExp(claims)
 	}
 	claims, err := VerifyJWT(tok, s.JWTSecret)
 	if err != nil {
-		return http.StatusUnauthorized, err
+		return err
 	}
 	s.cache.put(tok, claims)
 	c.Claims = claims
-	return http.StatusOK, nil
+	return nil
 }
 
-// replaceTags resolves @-tags inside an identifier. @uuid and @nanoid[N] generate
-// values; any other @name is looked up in the verified JWT claims. A missing
-// claim is an error (fail closed). Numeric claims are rendered as integers to
-// avoid scientific notation (the doptime float64-id hazard).
-func (c *ReqCtx) replaceTags(input string) (string, error) {
-	if !strings.Contains(input, "@") {
-		return input, nil
-	}
-	parts := strings.Split(input, "@")
-	var sb strings.Builder
-	sb.WriteString(parts[0])
-	for _, tag := range parts[1:] {
-		switch {
-		case tag == "uuid":
-			sb.WriteString(newUUID())
-		case strings.HasPrefix(tag, "nanoid"):
-			n := 21
-			if rest := strings.TrimPrefix(tag, "nanoid"); rest != "" {
-				if m, err := strconv.Atoi(rest); err == nil && m > 0 {
-					n = m
-				}
-			}
-			sb.WriteString(nanoID(n))
-		default:
-			v, ok := c.Claims[tag]
-			if !ok {
-				return "", fmt.Errorf("jwt missing claim %q for @-binding", tag)
-			}
-			sb.WriteString(claimToString(v))
+// resolveKeys replaces the @-tags in every ?f=.
+func (c *ReqCtx) resolveKeys() error {
+	out := make([]string, len(c.Fields))
+	for i, f := range c.Fields {
+		var err error
+		if out[i], err = c.replaceTags(f); err != nil {
+			return err
 		}
 	}
+	c.Fields = out
+	return nil
+}
+
+// keyTag finds a tag: "@name" at the start of the key or after a character that is not
+// a letter or a digit.
+//
+// "Anywhere" is what it used to be, and it made every e-mail address an error: the key
+// "ana@example.com" asked for a claim called "example.com". The rule is shared with
+// ts/src/tags.ts and pinned by spec/vectors/tags.json.
+var keyTag = regexp.MustCompile(`(^|[^A-Za-z0-9])@([A-Za-z_][A-Za-z0-9_]*)`)
+
+// replaceTags resolves the tags of one key: @uuid and @nanoid[N] generate, any other
+// @name is a verified claim. A claim the token does not carry is a refusal, never an
+// empty string or the literal text.
+func (c *ReqCtx) replaceTags(key string) (string, error) {
+	if !strings.Contains(key, "@") {
+		return key, nil
+	}
+	var sb strings.Builder
+	at := 0
+	for _, m := range keyTag.FindAllStringSubmatchIndex(key, -1) {
+		sb.WriteString(key[at:m[3]])
+		at = m[1]
+		tag := key[m[4]:m[5]]
+		switch n, isNano := nanoidTag(tag); {
+		case tag == "uuid":
+			sb.WriteString(newUUID())
+		case isNano:
+			sb.WriteString(nanoID(n))
+		default:
+			v := claimToString(c.Claims[tag])
+			if v == "" {
+				return "", &httpError{http.StatusUnauthorized, "unauthorized", "the token has no claim " + strconv.Quote(tag) + " for the key"}
+			}
+			sb.WriteString(v)
+		}
+	}
+	sb.WriteString(key[at:])
 	return sb.String(), nil
 }
 
-func claimToString(v any) string {
-	switch n := v.(type) {
-	case json.Number:
-		if i, err := n.Int64(); err == nil {
-			return strconv.FormatInt(i, 10)
-		}
-		return n.String()
-	case float64:
-		if n == float64(int64(n)) {
-			return strconv.FormatInt(int64(n), 10)
-		}
-		return strconv.FormatFloat(n, 'f', -1, 64)
-	case string:
-		return n
-	default:
-		return fmt.Sprint(v)
+// nanoidTag parses "nanoid" and "nanoid<N>", 1 to 256 characters.
+func nanoidTag(tag string) (int, bool) {
+	rest, ok := strings.CutPrefix(tag, "nanoid")
+	if !ok {
+		return 0, false
 	}
+	if rest == "" {
+		return 21, true
+	}
+	n, err := strconv.Atoi(rest)
+	return n, err == nil && n > 0 && n <= 256
 }
 
-// buildParams assembles the param map: query + headers + (already-parsed) body,
-// then strips any client-supplied @-key (anti-forgery), then injects the
-// server-controlled @-context and all JWT claims as @<claim>.
-func (s *Server) buildParams(r *http.Request, c *ReqCtx) {
-	if c.Params == nil {
-		c.Params = map[string]any{}
+// claimToString renders a claim used as a key; "" for one that cannot be.
+func claimToString(v any) string {
+	s, _ := dopdb.Identity(v)
+	return s
+}
+
+// context is the server-controlled part of a request, as "@name" keys. The claims come
+// last under their own names but never replace a server value.
+func (c *ReqCtx) context(r *http.Request) map[string]any {
+	m := make(map[string]any, len(c.Claims)+7)
+	for k, v := range c.Claims {
+		m["@"+k] = v
 	}
-	for k, v := range c.Queries {
-		if len(v) == 1 {
-			c.Params[k] = v[0]
-		} else {
+	m["@key"] = c.Coll
+	m["@field"] = c.Field()
+	m["@remoteAddr"] = r.RemoteAddr
+	m["@host"] = r.Host
+	m["@method"] = r.Method
+	m["@path"] = r.URL.Path
+	m["@rawQuery"] = r.URL.RawQuery
+	return m
+}
+
+// mergeBody folds a JSON object body into the params of an api call. Query parameters
+// give way to the body, and neither can set an @-key. A body that is JSON but not an
+// object is left for the endpoint to decode; one that is not JSON is an error.
+func (c *ReqCtx) mergeBody() error {
+	if len(bytes.TrimSpace(c.Body)) == 0 {
+		return nil
+	}
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(c.Body))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return &httpError{http.StatusBadRequest, "validation", "invalid JSON body"}
+	}
+	m, _ := v.(map[string]any)
+	for k, v := range m {
+		if !strings.HasPrefix(k, "@") {
 			c.Params[k] = v
 		}
 	}
-	// Request headers are NOT merged into Params.
-	//
-	// They used to be, every one of them. On a collection whose value type is a
-	// free-form map, HSET stores Params verbatim — so `Authorization: Bearer
-	// <jwt>` and every Cookie were written into the document and came back out of
-	// any hgetall or find the caller (or a co-tenant with read access) could run.
-	// A credential store is not what a document collection is for. Nothing in the
-	// framework reads request headers as data: @-binding takes identity from the
-	// verified claims, and the few headers that matter are read explicitly.
-
-	// Strip forged @-params: clients may never supply @-prefixed keys.
-	for k := range c.Params {
-		if strings.HasPrefix(k, "@") {
-			delete(c.Params, k)
-		}
-	}
-
-	// Inject server-controlled context.
-	c.Params["@key"] = c.Coll
-	c.Params["@field"] = c.Field()
-	c.Params["@remoteAddr"] = r.RemoteAddr
-	c.Params["@host"] = r.Host
-	c.Params["@method"] = r.Method
-	c.Params["@path"] = r.URL.Path
-	c.Params["@rawQuery"] = r.URL.RawQuery
-	for k, v := range c.Claims {
-		c.Params["@"+k] = v
-	}
-}
-
-// mergeBody folds a decoded JSON body object into the params (its non-@ fields),
-// for write commands. @-context injected earlier wins and the body may never
-// carry @-keys. Returns false if the body was not a JSON object.
-func (c *ReqCtx) mergeBody() bool {
-	if len(c.Body) == 0 {
-		return false
-	}
-	m := map[string]any{}
-	dec := json.NewDecoder(strings.NewReader(string(c.Body)))
-	dec.UseNumber()
-	if err := dec.Decode(&m); err != nil {
-		return false
-	}
-	for k, v := range m {
-		if strings.HasPrefix(k, "@") {
-			continue // never let the body carry @-context
-		}
-		c.Params[k] = v
-	}
-	return true
+	return nil
 }
 
 // ---- local uuid / nanoid (no external deps) ----

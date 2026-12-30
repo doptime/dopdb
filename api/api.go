@@ -19,6 +19,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -103,26 +104,28 @@ func (c *Ctx[i, o]) CallByMap(_ context.Context, params map[string]any, body []b
 }
 
 // decodeInput builds the typed input from the merged param map via a JSON
-// round-trip (honouring json tags, including @-context tags). For a non-object
-// body (a bare JSON array/scalar) it falls back to decoding the body directly.
+// round-trip (honouring json tags, including @-context tags). A body that is a bare JSON
+// array or scalar cannot be merged into a map and is decoded directly.
 func (c *Ctx[i, o]) decodeInput(params map[string]any, body []byte) (i, error) {
 	var in i
-	src, err := json.Marshal(params)
-	if err != nil {
-		return in, err
-	}
-	if len(params) == 0 && len(body) > 0 {
-		src = body // non-object body case
+	src := bytes.TrimSpace(body)
+	if len(src) == 0 || src[0] == '{' {
+		var err error
+		if src, err = json.Marshal(params); err != nil {
+			return in, err
+		}
 	}
 	if c.iIsPtr {
 		pv := reflect.New(c.iElem)
 		if err := json.Unmarshal(src, pv.Interface()); err != nil {
-			return in, err
+			return in, fmt.Errorf("%w: %w", dopdb.ErrInvalid, err)
 		}
 		return pv.Interface().(i), nil
 	}
-	err = json.Unmarshal(src, &in)
-	return in, err
+	if err := json.Unmarshal(src, &in); err != nil {
+		return in, fmt.Errorf("%w: %w", dopdb.ErrInvalid, err)
+	}
+	return in, nil
 }
 
 // validationTarget returns a *T pointer to the input for the validator, whether
@@ -208,34 +211,33 @@ var disallowedNames = map[string]bool{
 	"complex64": true, "complex128": true, "map": true,
 }
 
-// affixes stripped from a TYPE name before lower-casing (prefix and suffix).
-// Explicit names (WithName / RegisterDynamic) are taken literally — only cased.
-var affixes = []string{"input", "param", "output", "arg", "req", "src", "data", "in", "out"}
+// affixes are stripped from a TYPE name, one suffix and one prefix, as whole words: the
+// "In" of InDemo, not the "In" of Invoice; the "Req" of LoginReq, not the "in" of Login.
+// Matching letters instead of words used to serve type Login at /api/log and Invoice at
+// /api/voice. Explicit names (WithName) are taken literally.
+var affixes = []string{"Input", "Param", "Output", "Arg", "Req", "Src", "Data", "In", "Out"}
 
 // cleanName is the literal normalization for explicit names and lookups:
 // trim + lower-case. No affix stripping, no prefix. Routing is therefore
 // case-insensitive (/api/Demo and /api/demo hit the same endpoint).
 func cleanName(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
-// apiNameByType derives an endpoint name from a Go input type, stripping one
-// leading/trailing affix (so DreamAnalyzerInput -> "dreamanalyzer"). Returns ""
-// for a scalar/disallowed type name (the caller rejects that).
+// apiNameByType derives an endpoint name from a Go input type (DreamAnalyzerInput ->
+// "dreamanalyzer"). Returns "" for a scalar type name (the caller rejects that).
 func apiNameByType(t reflect.Type) string {
 	for t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
 		t = t.Elem()
 	}
 	name := t.Name()
-	low := strings.ToLower(name)
-	for _, a := range affixes { // strip one suffix
-		if strings.HasSuffix(low, a) && len(name) > len(a) {
-			name = name[:len(name)-len(a)]
+	for _, a := range affixes {
+		if rest, ok := strings.CutSuffix(name, a); ok && rest != "" {
+			name = rest
 			break
 		}
 	}
-	low = strings.ToLower(name)
-	for _, a := range affixes { // strip one prefix
-		if strings.HasPrefix(low, a) && len(name) > len(a) {
-			name = name[len(a):]
+	for _, a := range affixes {
+		if rest, ok := strings.CutPrefix(name, a); ok && rest != "" && rest[0] >= 'A' && rest[0] <= 'Z' {
+			name = rest
 			break
 		}
 	}

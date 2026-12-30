@@ -3,6 +3,7 @@ package httpserve
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -12,46 +13,20 @@ import (
 
 // Serve is the one-line bootstrap. Given a loaded config it connects every
 // [[kvrocks]] datasource, installs them on dopdb, builds the HTTP handler,
-// applies CORS, and listens. Register your collections (dopdb.RegisterHttp) and grant
-// permissions before calling, or pass a configured permission set with
-// WithPermissions:
+// applies CORS, and listens until the listener fails. Define your collections with
+// HttpOn(...) before calling:
 //
 //	cfg, _ := config.Load("config.toml")
-//	perms := httpserve.NewPermissions()
-//	perms.Grant("HGET", "User"); perms.Grant("HSET", "User")
-//	log.Fatal(httpserve.Serve(cfg, httpserve.WithPermissions(perms)))
+//	dopdb.New[string, *Note](dopdb.WithCollection("notes")).HttpOn(dopdb.ReadOnly)
+//	log.Fatal(httpserve.Serve(cfg))
 //
-// Datasource selection per request is by ?ds=<name> (default "default").
+// Datasource selection per request is by ?ds=<name>.
 func Serve(cfg *config.Config, opts ...ServeOption) error {
-	ctx := context.Background()
-
-	sources := make([]dopdb.DatasourceConfig, 0, len(cfg.Kvrocks))
-	for _, k := range cfg.Kvrocks {
-		sources = append(sources, dopdb.DatasourceConfig{
-			Name:      k.Name,
-			URI:       k.URI,
-			Namespace: k.Namespace,
-			Password:  k.Password,
-		})
-	}
-	ds, err := dopdb.ConnectDatasources(ctx, sources)
+	h, err := ServeWithHandle(cfg, opts...)
 	if err != nil {
 		return err
 	}
-	dopdb.SetDatasources(ds)
-
-	o := &serveOptions{perms: NewPermissions()}
-	for _, opt := range opts {
-		opt(o)
-	}
-
-	h := NewHandler(NewServer(cfg.HTTP.JWTSecret), o.perms)
-
-	var handler http.Handler = h
-	if len(cfg.HTTP.CORSOrigins) > 0 {
-		handler = withCORS(handler, cfg.HTTP.CORSOrigins)
-	}
-	return http.ListenAndServe(cfg.HTTP.Addr, handler)
+	return <-h.ListenErr
 }
 
 // ServeHandle is what ServeWithHandle returns: the running HTTP server and a
@@ -67,7 +42,7 @@ type ServeHandle struct {
 
 // ServeWithHandle is like Serve but returns a *ServeHandle so the caller can
 // shut the server down gracefully. The Serve signature is kept for backward
-// compatibility (it delegates here and blocks on ListenAndServe).
+// compatibility (it delegates here and blocks).
 //
 //	srv, err := httpserve.ServeWithHandle(cfg, httpserve.WithPermissions(perms))
 //	// ... later ...
@@ -102,11 +77,9 @@ func ServeWithHandle(cfg *config.Config, opts ...ServeOption) (*ServeHandle, err
 		handler = withCORS(handler, cfg.HTTP.CORSOrigins)
 	}
 
-	// Timeouts. Without ReadHeaderTimeout a client that opens a connection and
-	// never finishes its headers holds a file descriptor indefinitely — the
-	// Slowloris shape, and cheap to run out of descriptors with. WriteTimeout
-	// stays zero on purpose: watch streams are long-lived by design and a write
-	// deadline would cut them.
+	// Without these a client that never finishes its request holds a connection
+	// forever. WriteTimeout stays zero: a watch is long-lived by design. (ReadTimeout
+	// would cut one too; serveWatch clears it for its own connection.)
 	srv := &http.Server{
 		Addr:              cfg.HTTP.Addr,
 		Handler:           handler,
@@ -115,42 +88,41 @@ func ServeWithHandle(cfg *config.Config, opts ...ServeOption) (*ServeHandle, err
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// A listener error used to be swallowed by an empty if-body, so a port
-	// collision left a process that was alive, silent, and serving nothing.
+	// Bind before returning, so a port that is taken is an error here and not a process
+	// that is alive, silent and serving nothing.
+	ln, err := net.Listen("tcp", cfg.HTTP.Addr)
+	if err != nil {
+		_ = ds.Close()
+		return nil, fmt.Errorf("httpserve: listen on %s: %w", cfg.HTTP.Addr, err)
+	}
 	listenErr := make(chan error, 1)
 	go func() {
-		err := srv.ListenAndServe()
-		if err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			listenErr <- err
 		}
 		close(listenErr)
 	}()
 
-	// Give the listener a moment to fail loudly rather than reporting success on
-	// a server that never bound its port.
-	select {
-	case err, open := <-listenErr:
-		if open && err != nil {
-			_ = ds.Close()
-			return nil, fmt.Errorf("httpserve: listen on %s: %w", cfg.HTTP.Addr, err)
-		}
-	case <-time.After(50 * time.Millisecond):
-	}
-
 	return &ServeHandle{
 		Server:    srv,
 		ListenErr: listenErr,
 		Close: func(ctx context.Context) error {
-			// Shut the listener down first, then hand back the KVRocks
-			// connections this call opened. Closing only the HTTP server left
-			// the whole pool behind, which the "shuts it down gracefully"
-			// contract does not allow — and it leaks on every restart of a
-			// long-lived process that uses this handle.
-			err := srv.Shutdown(ctx)
-			if cerr := ds.Close(); err == nil {
-				err = cerr
+			// Refuse new connections and let requests finish — but a watch never
+			// finishes by itself, so one open browser tab used to hang Close until ctx
+			// expired. End those, then hand back the KVRocks connections.
+			done := make(chan error, 1)
+			go func() { done <- srv.Shutdown(ctx) }()
+			for {
+				ds.EndWatches()
+				select {
+				case err := <-done:
+					if cerr := ds.Close(); err == nil {
+						err = cerr
+					}
+					return err
+				case <-time.After(50 * time.Millisecond):
+				}
 			}
-			return err
 		},
 	}, nil
 }

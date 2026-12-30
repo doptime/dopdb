@@ -140,6 +140,11 @@ func (c *Config) Validate() error {
 		if m.Namespace == "" {
 			return fmt.Errorf("config: datasource %q has no namespace", m.Name)
 		}
+		if strings.ContainsAny(m.Namespace, ":*?[]\\{} \t\r\n") {
+			// ':' separates the parts of a key: namespace "a:s" would overlap the
+			// String entries of namespace "a"
+			return fmt.Errorf("config: datasource %q: namespace %q may not contain ':', whitespace or glob characters", m.Name, m.Namespace)
+		}
 	}
 	if c.HTTP.JWTSecret == "" {
 		return fmt.Errorf("config: http jwt secret is empty (set env %q)", c.HTTP.JWTSecretEnv)

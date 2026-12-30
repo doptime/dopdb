@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const srcDir = resolve(dirname(new URL(import.meta.url).pathname), "../src");
+const srcDir = fileURLToPath(new URL("../src", import.meta.url));
 
 // ---------------------------------------------------------------------------
 // Helpers: parse a .ts file for local ".js" imports and for forbidden imports

@@ -1,123 +1,150 @@
-# 02 · HTTP layer & security model (URL · `@`-binding · command vocabulary · permissions · row-level isolation · watch)
+# 02 · HTTP
 
-The HTTP layer exposes the schema as a **closed** set of data commands plus a functional API, enforcing JWT `@`-binding, row-level isolation, and permissions at the boundary. Go lives in `httpserve/`, TS in `ts/src/server.ts`; behavior matches.
+## URLs
 
-## URL scheme
-
-- **Data commands**: `/api/<cmd>/<coll>` — two segments after `/api/`: command, then collection.
-- **Functional API**: `/api/<name>` — one segment after `/api/`.
-- **Data source**: query parameter `?ds=<name>`, default `default`. **The source is not in the path.**
-- **Keys**: query parameter `?f=` (repeatable, for hmget/hdel/etc.); `?f=@uid` triggers `@`-resolution.
-- **Queries**: the filter for `find/findone/count` goes in the **POST body** (JSON); plus `?limit= &skip= &s=<sort JSON> &p=<projection JSON>`. Range/score params for List/ZSet via query (`?start=&stop=`, `?min=&max=`, `?count=`, `?withscores=1`).
-
-Disambiguation: `/api/` followed by ≥2 segments whose first is in the vocabulary → data command; otherwise it is treated as `/api/<name>` functional API.
-
-## Command vocabulary (closed)
-
-**Hash**: `hget hset hsetnx hdel del hexists hgetall hkeys hvals hlen hincrby hincrbyfloat hmset hmget count find findone watch hscan hscannovalues hrandfield`
-
-**String**: `strget strset strsetall strgetall strdel` (STR* prefix avoids clashing with Set's S*)
-
-**List**: `lpush rpush lpop rpop lrange llen lindex lset lrem ltrim linsertbefore linsertafter` (blocking ops not implemented)
-
-**Set**: `sadd srem smembers sismember scard`
-
-**ZSet**: `zadd zrem zscore zcard zcount zincrby zrange zrevrange zrangebyscore zrevrangebyscore zrank zrevrank zpopmin zpopmax zremrangebyrank zremrangebyscore`
-
-Selected Hash semantics:
-
-| Command | Method | Semantics |
-|---|---|---|
-| `hget` | GET | get one (scoped: only mine, else 404) |
-| `hset` | POST | upsert one (body is the value; scoped write to another's id → 403) |
-| `hsetnx` | POST | write only if absent (existing → `{inserted:false}`, never 403) |
-| `hdel`/`del` | POST/GET | delete one/many (`?f=` repeatable) |
-| `hgetall`/`hkeys`/`hvals`/`hlen` | GET | all values / keys / count (scoped: only mine) |
-| `hincrby`/`hincrbyfloat` | GET | atomic `$inc` (int / float) |
-| `hmset`/`hmget` | POST/GET | batch write (`{id:{...}}`) / batch get (aligned to input, missing = null) |
-| `count`/`find`/`findone` | POST | count / array / first (filter in body; scoped AND-ed) |
-| `hscan`/`hscannovalues`/`hrandfield` | GET | glob scan (paginated) / random keys |
-| `watch` | GET | dopdb change channel → SSE (no replay) |
-
-Reads are GET, writes are POST (**enforced**: a write sent as GET is `405`), `watch` is GET + SSE. See `docs/TESTING.md` for exactly which commands the Go↔TS conformance harness compares.
-
-## `@`-binding (anti-forgery identity injection)
-
-For each request the server builds a context: verified JWT claims + server-injected `@key` (collection), `@field` (default = record key), `@remoteAddr`, `@host`, `@method`, `@path`, `@rawQuery`.
-
-- On write, fields tagged with `@uid` etc. are filled from the context, and **any `@`-key sent by the client is stripped** — identity cannot be forged.
-- `@`-markers in keys: `@uuid`/`@nanoid` are generated on the fly; `@<claim>` comes from the JWT. So `?f=@uid` means "my own record"; a missing claim **fails closed** (rejected).
-
-## SQL
-
-`POST /api/sql/<coll>` (body = the statement, or `{"sql":"..."}`) and `GET /api/sql/<coll>?q=<statement>` run a read-only `SELECT` against a **Hash** collection. It is a front end over the same query engine `FIND` uses — same cost, same operator set, same owner scope — with its own `Perm` bit so a collection exposes it explicitly. Rejected statements are `400 validation`. Full grammar and the security checks: `05-sql`.
-
-## Row-level isolation (owner scope)
-
-redisdb got tenant isolation for free from key naming (e.g. `userInfo<uid>`) — at the cost of every caller remembering to name keys that way. dopdb keeps isolation explicit instead, as a predicate the framework enforces.
-
-- Declare: `dopdb.SetOwnerScope("orders", "owner", "uid")` (document `owner` field == JWT claim `uid`). TS: collection `.ownerScope("owner")`.
-- Whole-collection reads (hgetall/hkeys/hlen/find/...) are forced to AND `{owner: me}`; the client cannot widen it.
-- Per-key ops (scoped hget/hset/hdel) intersect `{_id, owner}` and write through a `WATCH`/`MULTI` compare-and-set, eliminating a "read-then-write" race; writing another's id → 403, reading another's id → 404.
-- If a collection declares a scope but the request lacks the claim → rejected.
-- The same model applies to String/List/Set/ZSet — but a native Redis list has no document in which to store an owner, so for those four the predicate is enforced against the collection's owner index (`<ns>:<coll>:__owner`, key → owner): the first writer claims the key, and afterwards a foreign key reads as absent and writes as 403.
-
-## Permissions (expose + authorize via HttpOn)
-
-A collection is **off by default** on the HTTP side: until it calls `HttpOn(...)`, its data commands return 403. `HttpOn(...)` both registers the collection and declares which commands the client may call, as a bitmask:
-
-```go
-notes.HttpOn()                                 // no args = debug: ALL commands on
-notes.HttpOn(dopdb.ReadOnly)                    // reads only
-notes.HttpOn(dopdb.HGet | dopdb.HSet | dopdb.HDel) // exact set
+```
+/api/<cmd>/<coll>?f=<key>&ds=<datasource>      a data command
+/api/<name>                                    a functional endpoint
 ```
 
-`Perm` is a `uint64` bitmask (one bit per command across all types); groups `ReadOnly` / `Writes` / `All` / `HashAll` (= All). Tighten at runtime with `dopdb.SetHttpPerm(coll, ...)`; introspect with `dopdb.HttpPermNames(p)`. The gate is `dopdb.HttpAllowed(cmd, coll)`. A legacy `httpserve.Permissions` map (`Grant`/`Deny`, JSON-persistable) still works as a runtime override and is OR-ed with the bitmask. The functional API is gated under `API::<name>`.
+Reads are GET; those that take a filter also accept POST. **Writes are POST only** (405 otherwise), because links, prefetchers and proxies issue GETs. Bodies are JSON, at most 1 MiB (413).
 
-## watch (change channel → SSE)
+`?f=` repeats for commands that take several keys. `?ds=` defaults to the collection's own datasource; an unknown one is 400.
 
-`GET /api/watch/<coll>` returns `text/event-stream`, one line per change `data: {"type","id","doc"}`.
+## What is checked, in order
 
-KVRocks has no change stream, so dopdb publishes its own: every mutating Hash operation `PUBLISH`es to `<ns>:<coll>:__events`, and a watcher subscribes to that channel. Two things this buys, and two it costs.
+1. The command exists — 400
+2. The method fits — 405
+3. The caller may use this command here — 403
+4. The collection exists — 404
+5. It is of the command's kind — 404
+6. The datasource exists — 400
+7. A scoped collection has an identified caller — 401
+8. The keys are there and their `@`-tags resolve — 400, 401
 
-Buys:
+Permission comes before existence, so answers do not reveal which collections there are.
 
-- **No replica set**, and no `notify-keyspace-events` configuration — it works on a stock KVRocks.
-- The event carries the decoded document, not a cursor token.
+## Commands
 
-The Go and TypeScript engines both send a `: ping` comment every 25 s so proxies
-and load balancers do not drop an idle stream.
+Every document in an answer carries `_id`.
 
-Costs, stated plainly:
+### Hash
 
-- **No replay.** Redis pub/sub is fire-and-forget. There is no resume token, the server sends **no SSE `id:` line**, `Last-Event-ID` is deliberately ignored rather than pretending to resume, and a reconnect starts fresh — changes during the gap are missed.
-- **Only writes made through dopdb are visible.** A process writing the same keys with `redis-cli` is invisible to watchers.
-
-Unchanged: under owner-scope, an event is delivered only when its document satisfies the predicate — and **a delete carries no document, so it is not delivered under scope**.
-
-## JWT
-
-`Authorization: Bearer <token>`. Supports **HS256** (HMAC secret) and **RS256** (PEM/SPKI public-key verification); rejects `none` and unknown algorithms; checks `exp`.
-
-## Error wire protocol
-
-Every non-2xx response uses a uniform shape: `{ "error": "...", "code": "..." }`. Status ↔ `code` is fixed at 5 classes:
-
-| Status | code | Meaning |
+| Command | Parameters | Answer |
 |---|---|---|
-| 400 | `validation` | invalid params/input; may also carry `fields` per-field detail. Includes a String/List/Set/ZSet entry key that collides with dopdb's own bookkeeping names (`ErrReservedKey`) |
-| 401 | `unauthorized` | not authenticated / invalid JWT |
-| 403 | `forbidden` | not authorized, or row-level isolation denial (write to another → 403) |
-| 404 | `not_found` | document missing or collection not registered |
-| 409 | `conflict` | a `index:"unique"` violation (`ErrDuplicate`), or an increment against a field that does not hold a number (`ErrFieldType`) |
-| 500 | `error` | internal server error fallback |
+| `hget` | `f` | the document, or 404 |
+| `hmget` | `f`, repeated | an array aligned with the keys; `null` when absent |
+| `hgetall` | | `{ id: document }` |
+| `hkeys` · `hvals` | | an array |
+| `hlen` · `hexists` | `f` for `hexists` | `{ len }` · `{ exists }` |
+| `hset` | `f`; body: the document | `{ ok, key }` |
+| `hsetnx` | `f`; body: the document | `{ inserted, key }` |
+| `hmset` | body: `{ id: document }` | `{ ok }` |
+| `hdel` · `del` | `f`, repeated | `{ ok, deleted }` |
+| `hincrby` · `hincrbyfloat` | `f`, `field` (a dot path), `n` | `{ ok, value }` |
+| `find` | body: the filter (or `q`); `s`, `p`, `limit`, `skip` | an array |
+| `findone` | the same | the first match, or 404 |
+| `count` | body: the filter | `{ count }` |
+| `sql` | body: the statement (or `q`) | an array, or `{ count }` |
+| `hscan` · `hscannovalues` | `cursor`, `match`, `count` | `{ cursor, keys, values }` |
+| `hrandfield` | `count` | an array of ids |
+| `watch` | | an event stream |
 
-Both engines match; the client reconstructs a typed error from `code` (preferred) → `status` for `instanceof` branching.
+`s` is a sort (`{"age":-1}`) and `p` a projection (`{"name":1}`). `limit` is 100 unless given, and at most 1000.
 
-## One-line serve (Go)
+### String, List, Set, ZSet
+
+All take `f`, except `strsetall` and `strgetall`.
+
+| Command | Parameters | Answer |
+|---|---|---|
+| `strget` | | the value, or 404 |
+| `strset` | body `{ "v": value }`; `expiration` in seconds | `{ ok }` |
+| `strsetall` · `strgetall` | body `{ key: value }` · `match` | `{ ok }` · `{ key: value }` |
+| `strdel` | `f`, repeated | `{ ok, deleted }` |
+| `lpush` · `rpush` | body `{ "items": [...] }` | `{ ok, len }` |
+| `lpop` · `rpop` | | the item, or 404 |
+| `lrange` · `lindex` · `llen` | `start`, `stop` · `index` · | an array · the item or `null` · `{ len }` |
+| `lset` · `lrem` · `ltrim` | `index`, `{ "item" }` · `count`, `{ "item" }` · `start`, `stop` | `{ ok }` · `{ ok, removed }` · `{ ok }` |
+| `linsertbefore` · `linsertafter` | body `{ "pivot", "item" }` | `{ ok, inserted }` |
+| `sadd` · `srem` | body `{ "members": [...] }` | `{ ok, added }` · `{ ok, removed }` |
+| `smembers` · `sismember` · `scard` | · `member`, or body `{ "member" }` · | an array · `{ member }` · `{ card }` |
+| `zadd` · `zrem` | body `{ member: score }` · `{ "members" }` | a number |
+| `zscore` · `zincrby` | `member` · `member`, `n` | a number; `zscore` is 404 when absent |
+| `zrank` · `zrevrank` | `member` | `{ rank }`; `-1` when absent |
+| `zcard` · `zcount` | · `min`, `max` | `{ card }` · `{ count }` |
+| `zrange` · `zrevrange` | `start`, `stop`, `withscores=1` | `[member]`, or `[{ m, score }]` |
+| `zrangebyscore` · `zrevrangebyscore` | `min`, `max`, `withscores=1` | the same |
+| `zpopmin` · `zpopmax` | `count` | `[{ m, score }]` |
+| `zremrangebyrank` · `zremrangebyscore` | `start`, `stop` · `min`, `max` | a number |
+
+## `@`-tags
+
+In a key, `@name` at the start or after a character that is not a letter or digit is replaced on the server:
+
+- `@uuid`, `@nanoid`, `@nanoid12` generate. The answer to `hset` says what the key became.
+- any other name is a claim of the verified token: `?f=@uid` is "my own document". A missing claim is 401.
+
+`ana@example.com` is an ordinary key.
+
+In a document, fields bound to an `@`-name are filled by the server: claims, and `@key`, `@field`, `@remoteAddr`, `@host`, `@method`, `@path`, `@rawQuery`. Whatever a client sends under an `@`-name is dropped.
+
+## Owner scope
 
 ```go
-cfg, _ := config.Load("config.toml")            // read all [[kvrocks]]
-log.Fatal(httpserve.Serve(cfg))
-// connect all sources → SetDatasources → NewHandler → CORS → ListenAndServe
+dopdb.SetOwnerScope("notes", "owner", "uid")   // document field, token claim
 ```
+```ts
+collection({ owner: f.string().bind("@uid"), … }).named("notes").ownerScope("owner")
+lists(f.string()).named("inbox").scopedBy("@uid")
+```
+
+**Documents.** The server sets the owner field on every write. Somebody else's document reads as absent and refuses writes with 403. A document without an owner belongs to nobody. `hsetnx` on any existing id answers `inserted: false`, without saying whose it is. Collection-wide reads see the caller's documents, and cost what the caller owns.
+
+**Entries.** Each caller has a private key space, so the same name is a different key for each.
+
+A token without the claim is 401. Claims and owners are compared as strings, so a numeric `uid` fits a string field.
+
+## Permissions
+
+A collection is closed until it says which commands it takes:
+
+```go
+Notes.HttpOn(dopdb.ReadOnly | dopdb.HSet)   // HttpOn() without arguments opens everything: for debugging
+```
+
+`ReadOnly`, `Writes` and `All` are groups. `dopdb.SetHttpPerm` changes the set at run time. A `Permissions` map, which can be stored as JSON, adds grants on top; functional endpoints need one, as `API::<name>`.
+
+## Watch
+
+`GET /api/watch/<coll>` answers `text/event-stream`:
+
+```
+data: {"type":"insert","key":"n1","id":"n1","doc":{…}}
+```
+
+`key` and `id` are the same. `type` is `insert`, `replace`, `update` or `delete`; a delete has no `doc`. The headers are sent once the subscription is live, so changes made after them are seen. A comment every 25 seconds keeps proxies from closing the stream.
+
+- **No replay.** Changes during a gap are missed: read again after reconnecting.
+- Only writes made through dopdb are seen.
+- A scoped watcher receives its own changes, deletes included.
+- A consumer that falls 256 events behind is disconnected.
+
+## Tokens
+
+`Authorization: Bearer <jwt>`, HS256 or RS256 depending on whether the configured secret is a key or a PEM public key. `none`, a mismatched algorithm and expired tokens are refused with one message.
+
+## Errors
+
+`{ "error": "...", "code": "..." }`, and `fields` for validation in TypeScript.
+
+| | code | |
+|---|---|---|
+| 400 | `validation` | the request is wrong; nothing changed |
+| 401 | `unauthorized` | no valid token, or it lacks a needed claim |
+| 403 | `forbidden` | not permitted, or somebody else's document |
+| 404 | `not_found` | |
+| 405 | `method_not_allowed` | |
+| 409 | `conflict` | a unique value is taken, or the field cannot be incremented |
+| 413 | `payload_too_large` | |
+| 500 | `error` | the details are in the server's log |

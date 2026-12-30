@@ -3,731 +3,620 @@ package dopdb
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
+	"math"
+	"net/url"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 )
 
 // ----------------------------------------------------------------------------
-// The type-erasure bridge.
+// The bridge between HTTP and the typed collections.
 //
-// The HTTP layer dispatches by a collection NAME and a command STRING known
-// only at runtime, but Collection[K,V] is generic. HttpAccessor is the
-// non-generic surface the dispatcher calls; *Collection[K,V] implements it by
-// boxing V as any. This mirrors how doptime erased types behind
-// httpapi.ApiInterface / redisdb.IHttpKey.
+// The dispatcher knows a collection NAME and a command STRING at run time; the
+// collections are generic. HttpCollection is the non-generic surface between them:
+// one method, one request value. (v0.2 had five accessor interfaces with some seventy
+// methods, most of them in a scoped and an unscoped version, and a dispatcher as long
+// as all of them together.)
 //
-// The string key arriving here is already the canonical id (the @-resolved
-// ?f= value), so it is used directly as the hash field holding the document. ds
-// is the request datasource selector (?ds=, "default" when absent); every
-// operation runs against c.backend(ds), so the same collection can live in
-// several KVRocks namespaces.
-// Request bodies arrive as a merged param map decoded into V via a JSON
-// round-trip honouring the json tags we keep equal to the bson tags.
+// By the time HttpExec runs, httpserve has authenticated the caller, checked the
+// permission, matched the command to the collection's kind and checked the key count.
+// What is left to the collection is parsing its own arguments and doing the work. An
+// argument that does not parse is an error; it is never replaced by a default
+// (?index=abc once meant index 0, and overwrote the head of the list).
 // ----------------------------------------------------------------------------
 
-// HttpAccessor is the runtime, non-generic view of a collection used by the
-// HTTP dispatcher. Every method takes the request datasource ds and otherwise
-// engine-neutral types.
-type HttpAccessor interface {
+// HttpCollection is any collection reachable over HTTP.
+type HttpCollection interface {
 	Collection() string
-
-	HttpGet(ctx context.Context, ds, key string) (any, error)
-	HttpSet(ctx context.Context, ds, key string, params M) error
-	HttpSetNX(ctx context.Context, ds, key string, params M) (bool, error)
-	HttpDel(ctx context.Context, ds string, keys ...string) error
-	HttpExists(ctx context.Context, ds, key string) (bool, error)
-
-	// HttpGetAll returns all values; if scope is non-nil it is applied as a
-	// mandatory filter (the row-level isolation predicate).
-	// HttpGetAll returns {id: document}; HttpVals returns just the documents.
-	HttpGetAll(ctx context.Context, ds string, scope M) (any, error)
-	HttpVals(ctx context.Context, ds string, scope M) (any, error)
-	HttpKeys(ctx context.Context, ds string) (any, error)
-	HttpLen(ctx context.Context, ds string) (int64, error)
-	HttpIncrBy(ctx context.Context, ds, key, field string, delta float64) error
-
-	// HttpIncrByScoped increments with the ownership test inside the same
-	// transaction as the write. Splitting the two (check here, increment there)
-	// let an owner racing their own delete create an unowned ghost row, and let
-	// a third party's recreate absorb the increment.
-	HttpIncrByScoped(ctx context.Context, ds, key, field string, delta float64, ownerField, ownerVal string) error
-
-	// HttpKeysScoped / HttpLenScoped return only the caller's own keys / count
-	// for a row-scoped collection.
-	HttpKeysScoped(ctx context.Context, ds string, scope M) (any, error)
-	HttpLenScoped(ctx context.Context, ds string, scope M) (int64, error)
-
-	// HttpFind ANDs scope (if any) with the caller filter, then sanitizes.
-	HttpFind(ctx context.Context, ds string, filter M, scope M, opt FindOpt) (any, error)
-
-	// HttpSQL runs a SELECT. The statement is parsed, its FROM clause checked
-	// against this collection, and the result handed to the same evaluator FIND
-	// uses. Only Hash collections implement it.
-	HttpSQL(ctx context.Context, ds, sqlText string, scope M, maxLimit, defLimit int64) (any, error)
-
-	// Scoped per-key operations enforce row-level ownership for collections that
-	// declared an owner scope.
-	HttpGetScoped(ctx context.Context, ds, key string, scope M) (any, error)
-	HttpExistsScoped(ctx context.Context, ds, key string, scope M) (bool, error)
-	HttpSetScoped(ctx context.Context, ds, key string, params M, scope M) error
-	HttpDelScoped(ctx context.Context, ds, key string, scope M) error
-	HttpSetNXScoped(ctx context.Context, ds, key string, params M, scope M) (bool, error)
-
-	// Batch + query extras.
-	HttpMSet(ctx context.Context, ds string, items map[string]M, scope M) error
-	HttpMGet(ctx context.Context, ds string, scope M, keys ...string) (any, error)
-	HttpCount(ctx context.Context, ds string, filter M, scope M) (int64, error)
-	HttpFindOne(ctx context.Context, ds string, filter M, scope M) (any, error)
-
-	// HttpWatch streams change events; emit is called per event and returns a
-	// non-nil error to stop the stream (e.g. the client disconnected). Events
-	// come from dopdb's own publication channel, not from a server-side change
-	// feed — see kvrocks.go watch.
-	HttpWatch(ctx context.Context, ds string, scope M, emit func(op, id string, doc any) error) error
-
-	// Hash scan/sample (Redis HSCAN / HSCANNOVALUES / HRANDFIELD). scope, when
-	// non-nil, restricts to the caller's own rows (owner-scope).
-	HttpRandField(ctx context.Context, ds string, count int, scope M) (any, error)
-	HttpScan(ctx context.Context, ds, match string, cursor string, count int64, scope M) (any, error)
-	HttpScanNoValues(ctx context.Context, ds, match string, cursor string, count int64, scope M) (any, error)
+	Kind() Kind
+	// HttpExec runs one command and returns the value to send as JSON.
+	HttpExec(ctx context.Context, r *HttpReq) (any, error)
 }
 
-// HttpKey is the minimal registration interface — any collection reachable
-// over HTTP. HttpAccessor (the Hash family) satisfies it; the
-// String/List/Set/ZSet collection types satisfy it via their own accessor
-// interfaces, and the dispatcher type-asserts to the right one per command.
-type HttpKey interface {
-	Collection() string
+// HttpWatcher is implemented by collections that can stream changes.
+type HttpWatcher interface {
+	// HttpWatch calls ready once the subscription is live, then emit per event,
+	// until ctx ends or emit fails.
+	HttpWatch(ctx context.Context, r *HttpReq, ready func(), emit func(op, id string, doc any) error) error
 }
+
+// HttpReq is one authenticated data command.
+type HttpReq struct {
+	Cmd     string   // canonical upper-case name
+	DS      string   // ?ds=; "" is the collection's own datasource
+	Keys    []string // ?f=, with @-tags resolved
+	Scope   Scope
+	Query   url.Values
+	Body    []byte
+	Context map[string]any // "@name" -> server-controlled value, for json:"@name" fields
+}
+
+// Key returns the first ?f=.
+func (r *HttpReq) Key() string {
+	if len(r.Keys) == 0 {
+		return ""
+	}
+	return r.Keys[0]
+}
+
+// Int reads an integer query parameter.
+func (r *HttpReq) Int(name string, def int64) (int64, error) {
+	s := r.Query.Get(name)
+	if s == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, invalid("?%s= must be an integer, got %q", name, s)
+	}
+	return n, nil
+}
+
+// Float reads a number; "inf", "+inf" and "-inf" are accepted, as in Redis.
+func (r *HttpReq) Float(name string, def float64) (float64, error) {
+	s := r.Query.Get(name)
+	if s == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) {
+		return 0, invalid("?%s= must be a number, got %q", name, s)
+	}
+	return f, nil
+}
+
+// span reads ?start= and ?stop=, defaulting to everything.
+func (r *HttpReq) span() (start, stop int64, err error) {
+	if start, err = r.Int("start", 0); err != nil {
+		return 0, 0, err
+	}
+	stop, err = r.Int("stop", -1)
+	return start, stop, err
+}
+
+// member reads one required, non-null member of a JSON object body.
+func (r *HttpReq) member(name string) (any, error) {
+	m, err := parseObject(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if m[name] == nil {
+		return nil, invalid(`%s body needs {"%s":<value>}`, r.Cmd, name)
+	}
+	return m[name], nil
+}
+
+func (r *HttpReq) list(name string) ([]any, error) {
+	v, err := r.member(name)
+	if err != nil {
+		return nil, err
+	}
+	l, ok := v.([]any)
+	if !ok {
+		return nil, invalid(`%s body needs {"%s":[...]}`, r.Cmd, name)
+	}
+	return l, nil
+}
+
+// filter reads a FIND-style filter from ?q= or the body; neither means {}.
+func (r *HttpReq) filter() (M, error) {
+	src := []byte(r.Query.Get("q"))
+	if len(src) == 0 {
+		src = r.Body
+	}
+	if len(strings.TrimSpace(string(src))) == 0 {
+		return M{}, nil
+	}
+	return parseObject(src)
+}
+
+// shape reads ?s= or ?p=: a JSON object of field -> number/boolean.
+func (r *HttpReq) shape(name string) (M, error) {
+	src := r.Query.Get(name)
+	if src == "" {
+		return nil, nil
+	}
+	m, err := parseObject([]byte(src))
+	if err != nil {
+		return nil, invalid("invalid ?%s=: expected a JSON object", name)
+	}
+	for k, v := range m {
+		if k == "" || strings.Contains(k, "$") {
+			return nil, invalid("invalid ?%s= field %q", name, k)
+		}
+		if _, isBool := v.(bool); !isBool {
+			if _, isNum := asFloat(v); !isNum {
+				return nil, invalid("invalid ?%s= value for %q (expected a number or a boolean)", name, k)
+			}
+		}
+	}
+	return m, nil
+}
+
+var okBody = map[string]any{"ok": true}
+
+func errWrongCommand(cmd string) error { return invalid("%s is not served by this collection", cmd) }
+
+// ---- registry ---------------------------------------------------------------
 
 var (
-	httpAccessors   = map[string]HttpKey{}
-	httpAccessorsMu sync.RWMutex
+	httpCollections   = map[string]HttpCollection{}
+	httpCollectionsMu sync.RWMutex
 )
 
-// RegisterHttp exposes a collection to the HTTP data-command layer under its
-// collection name. Call once per collection you want reachable from the client.
-func RegisterHttp(a HttpKey) {
-	httpAccessorsMu.Lock()
-	defer httpAccessorsMu.Unlock()
-	httpAccessors[a.Collection()] = a
+// RegisterHttp makes a collection reachable by name. HttpOn calls it.
+func RegisterHttp(c HttpCollection) {
+	httpCollectionsMu.Lock()
+	defer httpCollectionsMu.Unlock()
+	httpCollections[c.Collection()] = c
 }
 
-// LookupHttp resolves a registered accessor by collection name.
-func LookupHttp(coll string) (HttpKey, bool) {
-	httpAccessorsMu.RLock()
-	defer httpAccessorsMu.RUnlock()
-	a, ok := httpAccessors[coll]
-	return a, ok
+// LookupHttp resolves a registered collection.
+func LookupHttp(coll string) (HttpCollection, bool) {
+	httpCollectionsMu.RLock()
+	defer httpCollectionsMu.RUnlock()
+	c, ok := httpCollections[coll]
+	return c, ok
 }
 
-// RegisteredCollections returns the names of all collections registered for HTTP
-// access (used by Serve to auto-grant / introspect).
+// RegisteredCollections returns the names of all registered collections.
 func RegisteredCollections() []string {
-	httpAccessorsMu.RLock()
-	defer httpAccessorsMu.RUnlock()
-	out := make([]string, 0, len(httpAccessors))
-	for k := range httpAccessors {
+	httpCollectionsMu.RLock()
+	defer httpCollectionsMu.RUnlock()
+	out := make([]string, 0, len(httpCollections))
+	for k := range httpCollections {
 		out = append(out, k)
 	}
 	return out
 }
 
-// compile-time assertion that a Collection satisfies HttpAccessor.
-var _ HttpAccessor = (*Collection[string, any])(nil)
+// ---- the Hash family --------------------------------------------------------
 
-// ---- Collection[K,V] implements HttpAccessor ----
+var (
+	_ HttpCollection = (*Collection[string, any])(nil)
+	_ HttpWatcher    = (*Collection[string, any])(nil)
+)
 
-func (c *Collection[K, V]) valueFromParams(params M) (V, error) {
-	var v V
-	b, err := json.Marshal(params)
-	if err != nil {
-		return v, err
-	}
-	if c.vIsPtr {
-		pv := reflect.New(c.vElemType)
-		if err := json.Unmarshal(b, pv.Interface()); err != nil {
-			return v, err
-		}
-		return pv.Interface().(V), nil
-	}
-	err = json.Unmarshal(b, &v)
-	return v, err
+// Limits of the HTTP surface; ts/src/server.ts has the same two.
+const (
+	defaultLimit = 100  // FIND and SQL without a limit
+	maxLimit     = 1000 // the most they, HSCAN and HRANDFIELD return
+)
+
+// document is what a stored document looks like on the wire: V's JSON plus "_id".
+//
+// The id lives in the hash field, not in the document, so v0.2's Go engine left it out
+// of FIND results unless V happened to declare a `json:"_id"` field; the TypeScript
+// engine always sent it. A client that cannot tell which document it was given cannot
+// update it, so both now always do.
+type document struct {
+	id string
+	v  any
 }
 
-func (c *Collection[K, V]) decodeMany(ids []string, docs [][]byte) (any, error) {
-	out := make([]V, len(docs))
-	var err error
-	for i, b := range docs {
-		if out[i], err = c.decodeAt(b, ids[i]); err != nil {
+func (d document) MarshalJSON() ([]byte, error) {
+	if m, ok := d.v.(map[string]any); ok && m != nil {
+		cp := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cp[k] = v
+		}
+		cp["_id"] = d.id
+		return json.Marshal(cp)
+	}
+	b, err := json.Marshal(d.v)
+	if err != nil || len(b) < 2 || b[0] != '{' || hasIDField(reflect.TypeOf(d.v)) {
+		return b, err
+	}
+	id, err := json.Marshal(d.id)
+	if err != nil {
+		return nil, err
+	}
+	out := append(append([]byte(`{"_id":`), id...), ',')
+	if b[1] == '}' {
+		out = out[:len(out)-1]
+	}
+	return append(out, b[1:]...), nil
+}
+
+func hasIDField(t reflect.Type) bool {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t != nil && t.Kind() == reflect.Struct && idFieldIndex(t) >= 0
+}
+
+func (c *Collection[K, V]) document(raw, id string) (any, error) {
+	v, err := c.decodeAt(raw, id)
+	return document{id: id, v: v}, err
+}
+
+func (c *Collection[K, V]) documents(rows []row, projected bool) ([]any, error) {
+	out := make([]any, len(rows))
+	for i, r := range rows {
+		if projected { // exactly the fields asked for, not V's zero values beside them
+			out[i] = r.doc
+			continue
+		}
+		var err error
+		if out[i], err = c.document(r.raw, r.id); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-// findDS sanitizes filter, runs it against datasource ds, and decodes the rows.
-func (c *Collection[K, V]) findDS(ctx context.Context, ds string, filter M, opt FindOpt) ([]V, error) {
+// encodeBody turns a JSON object into the bytes to store. @-keys come only from the
+// verified context, and the owner field only from the scope; whatever the client sent
+// under those names is discarded.
+func (c *Collection[K, V]) encodeBody(r *HttpReq, body map[string]any, key string) (string, error) {
+	for k := range body {
+		if strings.HasPrefix(k, "@") {
+			delete(body, k)
+		}
+	}
+	delete(body, "_id") // the key says which document this is
+	isStruct := c.structType != nil
+	if isStruct { // a free-form map must not end up storing the request context
+		for k, v := range r.Context {
+			body[k] = v
+		}
+		body["@field"] = key
+	}
+	if r.Scope.On() {
+		body[r.Scope.Field] = c.ownerValue(r.Scope)
+	}
+	var v V
+	if m, isMap := any(&v).(*map[string]any); isMap {
+		*m = body // already exact: no round trip through float64
+	} else {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return "", err
+		}
+		if err := json.Unmarshal(b, &v); err != nil {
+			return "", invalid("%v", err)
+		}
+	}
+	return c.encode(v)
+}
+
+// ownerValue is the caller's id as V's owner field wants it: a numeric claim still fits
+// a string field, and a numeric string an integer one.
+func (c *Collection[K, V]) ownerValue(s Scope) any {
+	if c.structType != nil {
+		if f, ok := fieldByJSONName(c.structType, s.Field); ok {
+			switch f.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				return json.Number(s.Owner)
+			}
+		}
+	}
+	return s.Owner
+}
+
+func fieldByJSONName(t reflect.Type, name string) (reflect.Type, bool) {
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		n, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if n == name || n == "" && f.Name == name {
+			ft := f.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			return ft, true
+		}
+	}
+	return nil, false
+}
+
+// HttpExec implements HttpCollection.
+func (c *Collection[K, V]) HttpExec(ctx context.Context, r *HttpReq) (any, error) {
+	b, key, s := c.backendRaw(r.DS), r.Key(), r.Scope
+	switch r.Cmd {
+	case "HGET":
+		raw, err := b.getScoped(ctx, c.coll, key, s)
+		if err != nil {
+			return nil, err
+		}
+		return c.document(raw, key)
+
+	case "HSET", "HSETNX":
+		if _, err := parseKey[K](key); err != nil {
+			return nil, err // a key no reader could decode must not be written
+		}
+		body, err := parseObject(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		doc, err := c.encodeBody(r, body, key)
+		if err != nil {
+			return nil, err
+		}
+		// The key goes back to the caller: with ?f=@uuid only the server knows it.
+		if r.Cmd == "HSET" {
+			return map[string]any{"ok": true, "key": key}, b.put(ctx, c.coll, key, doc, s)
+		}
+		inserted, err := b.putIfAbsent(ctx, c.coll, key, doc)
+		return map[string]any{"inserted": inserted, "key": key}, err
+
+	case "HMSET":
+		items, err := parseObject(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			return nil, invalid("HMSET requires a body {id:{...}}")
+		}
+		ids, docs := make([]string, 0, len(items)), make([]string, 0, len(items))
+		for id, v := range items {
+			body, isObj := v.(map[string]any)
+			if id == "" || !isObj {
+				return nil, invalid("HMSET requires a body {id:{...}}; %q is not an object", id)
+			}
+			if _, err := parseKey[K](id); err != nil {
+				return nil, err
+			}
+			doc, err := c.encodeBody(r, body, id)
+			if err != nil {
+				return nil, err
+			}
+			ids, docs = append(ids, id), append(docs, doc)
+		}
+		return okBody, b.putMany(ctx, c.coll, ids, docs, s)
+
+	case "HMGET":
+		docs, err := b.getMany(ctx, c.coll, r.Keys)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, len(docs))
+		for i, raw := range docs {
+			if raw == nil {
+				continue
+			}
+			if own, err := s.owns(*raw); err != nil {
+				return nil, err
+			} else if own { // someone else's document reads as missing
+				if out[i], err = c.document(*raw, r.Keys[i]); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return out, nil
+
+	case "HDEL", "DEL":
+		n, err := b.del(ctx, c.coll, r.Keys, s)
+		return map[string]any{"ok": true, "deleted": n}, err
+
+	case "HEXISTS":
+		_, err := b.getScoped(ctx, c.coll, key, s)
+		return map[string]any{"exists": err == nil}, ignoreNoDoc(err)
+
+	case "HGETALL":
+		out := map[string]any{}
+		err := b.each(ctx, c.coll, s, func(id, raw string) (err error) {
+			out[id], err = c.document(raw, id)
+			return err
+		})
+		return out, err
+
+	case "HVALS":
+		rows, err := b.find(ctx, c.coll, nil, FindOpt{}, s)
+		if err != nil {
+			return nil, err
+		}
+		return c.documents(rows, false)
+
+	case "HKEYS":
+		ids, err := b.ids(ctx, c.coll, s)
+		if err != nil {
+			return nil, err
+		}
+		return c.keysFromIDs(ids)
+
+	case "HLEN":
+		n, err := b.count(ctx, c.coll, s)
+		return map[string]any{"len": n}, err
+
+	case "HRANDFIELD":
+		n, err := r.Int("count", 1)
+		if err != nil {
+			return nil, err
+		}
+		ids, err := b.sample(ctx, c.coll, int(min(max(n, 1), maxLimit)), s)
+		if err != nil {
+			return nil, err
+		}
+		return c.keysFromIDs(ids)
+
+	case "HSCAN", "HSCANNOVALUES":
+		n, err := r.Int("count", 10)
+		if err != nil {
+			return nil, err
+		}
+		cursor := r.Query.Get("cursor")
+		if cursor == "" {
+			cursor = "0"
+		}
+		ids, raws, next, err := b.scan(ctx, c.coll, r.Query.Get("match"), cursor, min(max(n, 1), maxLimit), s)
+		if err != nil {
+			return nil, err
+		}
+		keys, err := c.keysFromIDs(ids)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"cursor": next, "keys": keys}
+		if r.Cmd == "HSCAN" {
+			vals := make([]any, len(raws))
+			for i := range raws {
+				if vals[i], err = c.document(raws[i], ids[i]); err != nil {
+					return nil, err
+				}
+			}
+			out["values"] = vals
+		}
+		return out, nil
+
+	case "HINCRBY", "HINCRBYFLOAT":
+		field := r.Query.Get("field")
+		if field == "" || !r.Query.Has("n") {
+			return nil, invalid("%s requires ?field= and ?n=", r.Cmd)
+		}
+		var by number
+		if r.Cmd == "HINCRBY" {
+			n, err := r.Int("n", 0)
+			if err != nil {
+				return nil, err
+			}
+			by = intNumber(n)
+		} else {
+			f, err := r.Float("n", 0)
+			if err != nil || math.IsInf(f, 0) {
+				return nil, invalid("?n= must be a finite number")
+			}
+			by = floatNumber(f)
+		}
+		v, err := b.incr(ctx, c.coll, key, field, by, s, c.fits)
+		return map[string]any{"ok": true, "value": v}, err
+
+	case "FIND":
+		filter, err := r.filter()
+		if err != nil {
+			return nil, err
+		}
+		var opt FindOpt
+		if opt.Limit, err = r.Int("limit", 0); err != nil {
+			return nil, err
+		}
+		if opt.Skip, err = r.Int("skip", 0); err != nil {
+			return nil, err
+		}
+		if opt.Sort, err = r.shape("s"); err != nil {
+			return nil, err
+		}
+		if opt.Projection, err = r.shape("p"); err != nil {
+			return nil, err
+		}
+		return c.httpFind(ctx, b, filter, opt, s)
+
+	case "FINDONE":
+		filter, err := r.filter()
+		if err != nil {
+			return nil, err
+		}
+		found, err := c.httpFind(ctx, b, filter, FindOpt{Limit: 1}, s)
+		if err != nil {
+			return nil, err
+		}
+		if len(found) == 0 {
+			return nil, ErrNoDoc
+		}
+		return found[0], nil
+
+	case "COUNT":
+		filter, err := r.filter()
+		if err != nil {
+			return nil, err
+		}
+		if filter, err = SanitizeFilter(filter); err != nil {
+			return nil, err
+		}
+		n, err := b.countFilter(ctx, c.coll, filter, s)
+		return map[string]any{"count": n}, err
+
+	case "SQL":
+		q, err := ParseSQL(r.statement())
+		if err != nil {
+			return nil, err
+		}
+		if err := q.CheckTable(c.coll); err != nil {
+			return nil, err
+		}
+		if !q.Count {
+			return c.httpFind(ctx, b, q.Filter, q.Opt, s)
+		}
+		filter, err := SanitizeFilter(q.Filter)
+		if err != nil {
+			return nil, err
+		}
+		n, err := b.countFilter(ctx, c.coll, filter, s)
+		return map[string]any{"count": n}, err
+	}
+	return nil, errWrongCommand(r.Cmd)
+}
+
+func ignoreNoDoc(err error) error {
+	if err == ErrNoDoc || isNoDoc(err) {
+		return nil
+	}
+	return err
+}
+
+// httpFind is FIND with the limits every caller gets.
+func (c *Collection[K, V]) httpFind(ctx context.Context, b *kvBackend, filter M, opt FindOpt, s Scope) ([]any, error) {
 	safe, err := SanitizeFilter(filter)
 	if err != nil {
 		return nil, err
 	}
-	ids, docs, err := c.backend(ds).find(ctx, c.coll, safe, opt)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]V, len(docs))
-	for i, b := range docs {
-		if out[i], err = c.decodeAt(b, ids[i]); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-func (c *Collection[K, V]) idsToKeys(ids []string) (any, error) {
-	out := make([]K, len(ids))
-	var err error
-	for i, id := range ids {
-		if out[i], err = c.deserializeKey(id); err != nil {
-			return nil, fmt.Errorf("dopdb: bad key %q in %s: %w", id, c.coll, err)
-		}
-	}
-	return out, nil
-}
-
-func (c *Collection[K, V]) HttpGet(ctx context.Context, ds, key string) (any, error) {
-	b, err := c.backend(ds).get(ctx, c.coll, key)
-	if err != nil {
-		return nil, err
-	}
-	return c.decodeAt(b, key)
-}
-
-func (c *Collection[K, V]) HttpSet(ctx context.Context, ds, key string, params M) error {
-	v, err := c.valueFromParams(params)
-	if err != nil {
-		return err
-	}
-	doc, err := c.encode(v)
-	if err != nil {
-		return err
-	}
-	return c.backend(ds).put(ctx, c.coll, key, doc)
-}
-
-func (c *Collection[K, V]) HttpSetNX(ctx context.Context, ds, key string, params M) (bool, error) {
-	v, err := c.valueFromParams(params)
-	if err != nil {
-		return false, err
-	}
-	doc, err := c.encode(v)
-	if err != nil {
-		return false, err
-	}
-	return c.backend(ds).putIfAbsent(ctx, c.coll, key, doc)
-}
-
-func (c *Collection[K, V]) HttpDel(ctx context.Context, ds string, keys ...string) error {
-	_, err := c.backend(ds).del(ctx, c.coll, keys)
-	return err
-}
-
-func (c *Collection[K, V]) HttpExists(ctx context.Context, ds, key string) (bool, error) {
-	return c.backend(ds).exists(ctx, c.coll, key)
-}
-
-// HttpGetAll returns {id: document}. The shape is a contract, not an accident:
-// the TypeScript client types it as Record<id, T> and the docs show `all[id]`,
-// so returning an array here — which this used to do — silently broke every
-// consumer that switched engines.
-func (c *Collection[K, V]) HttpGetAll(ctx context.Context, ds string, scope M) (any, error) {
-	var (
-		ids  []string
-		docs [][]byte
-		err  error
-	)
-	if len(scope) > 0 {
-		ids, docs, err = c.backend(ds).find(ctx, c.coll, scope, FindOpt{})
-	} else {
-		ids, docs, err = c.backend(ds).all(ctx, c.coll)
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]V, len(ids))
-	for i, id := range ids {
-		v, derr := c.decodeAt(docs[i], id)
-		if derr != nil {
-			return nil, derr
-		}
-		out[id] = v
-	}
-	return out, nil
-}
-
-// HttpVals returns the documents as an array (HVALS semantics).
-func (c *Collection[K, V]) HttpVals(ctx context.Context, ds string, scope M) (any, error) {
-	if len(scope) > 0 {
-		return c.findDS(ctx, ds, scope, FindOpt{})
-	}
-	ids, docs, err := c.backend(ds).all(ctx, c.coll)
-	if err != nil {
-		return nil, err
-	}
-	return c.decodeMany(ids, docs)
-}
-
-func (c *Collection[K, V]) HttpKeys(ctx context.Context, ds string) (any, error) {
-	ids, err := c.backend(ds).ids(ctx, c.coll)
-	if err != nil {
-		return nil, err
-	}
-	return c.idsToKeys(ids)
-}
-
-func (c *Collection[K, V]) HttpLen(ctx context.Context, ds string) (int64, error) {
-	return c.backend(ds).count(ctx, c.coll)
-}
-
-func (c *Collection[K, V]) HttpIncrBy(ctx context.Context, ds, key, field string, delta float64) error {
-	return c.backend(ds).incr(ctx, c.coll, key, field, delta)
-}
-
-// HttpIncrByScoped increments only a document the caller owns. A missing document
-// is ErrForbidden, never an upsert: an upsert here would write a row with no
-// owner field, invisible to every scoped read and delete afterwards.
-func (c *Collection[K, V]) HttpIncrByScoped(ctx context.Context, ds, key, field string, delta float64, ownerField, ownerVal string) error {
-	return c.backend(ds).incrScoped(ctx, c.coll, key, field, delta, ownerField, ownerVal)
-}
-
-// keysByScope returns the keys of documents matching the (server-derived) owner
-// predicate, used by the scoped HKEYS/HLEN. scope is trusted but sanitized for
-// uniformity with every other Find path.
-func (c *Collection[K, V]) keysByScope(ctx context.Context, ds string, scope M) ([]K, error) {
-	safe, err := SanitizeFilter(scope)
-	if err != nil {
-		return nil, err
-	}
-	ids, _, err := c.backend(ds).find(ctx, c.coll, safe, FindOpt{})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]K, len(ids))
-	for i, id := range ids {
-		if out[i], err = c.deserializeKey(id); err != nil {
-			return nil, fmt.Errorf("dopdb: bad key %q in %s: %w", id, c.coll, err)
-		}
-	}
-	return out, nil
-}
-
-func (c *Collection[K, V]) HttpKeysScoped(ctx context.Context, ds string, scope M) (any, error) {
-	return c.keysByScope(ctx, ds, scope)
-}
-
-func (c *Collection[K, V]) HttpLenScoped(ctx context.Context, ds string, scope M) (int64, error) {
-	ks, err := c.keysByScope(ctx, ds, scope)
-	if err != nil {
-		return 0, err
-	}
-	return int64(len(ks)), nil
-}
-
-func (c *Collection[K, V]) HttpFind(ctx context.Context, ds string, filter M, scope M, opt FindOpt) (any, error) {
-	return c.findDS(ctx, ds, mergeScope(filter, scope), opt)
-}
-
-// HttpSQL parses and runs a SELECT. Three things happen here that the native
-// Query does not do, because this is the untrusted path:
-//   - the FROM clause is checked against this collection, so SQL cannot reach a
-//     collection the caller was not granted;
-//   - the owner scope is AND-ed in, so it cannot be widened by the statement;
-//   - LIMIT is defaulted and clamped exactly as FIND's ?limit= is.
-func (c *Collection[K, V]) HttpSQL(ctx context.Context, ds, sqlText string, scope M, maxLimit, defLimit int64) (any, error) {
-	q, err := ParseSQL(sqlText)
-	if err != nil {
-		return nil, err
-	}
-	if err := q.CheckTable(c.coll); err != nil {
-		return nil, err
-	}
-	merged := mergeScope(q.Filter, scope)
-	if q.Count {
-		safe, err := SanitizeFilter(merged)
-		if err != nil {
-			return nil, err
-		}
-		n, err := c.backend(ds).countFilter(ctx, c.coll, safe)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"count": n}, nil
-	}
-	opt := q.Opt
 	if opt.Limit <= 0 {
-		opt.Limit = defLimit
-	} else if opt.Limit > maxLimit {
-		opt.Limit = maxLimit
+		opt.Limit = defaultLimit
 	}
-	return c.findDS(ctx, ds, merged, opt)
-}
-
-// ---- scoped per-key operations ----
-// For an owner-scoped collection, a per-key request must not trust the key
-// alone: knowing another user's document id must not grant access. Per-key
-// reads evaluate the owner predicate on the one fetched row (O(1), one HGET +
-// one decode — mirroring the TS engine's b.get + matchFilter); writes use the
-// atomic putScoped (a WATCH/MULTI compare-and-set) so there is no
-// check-then-act window.
-//
-// Note the asymmetry with whole-collection reads (hgetall/find/count/hkeys):
-// those scan the collection by design (the only enforceable index is unique),
-// and the scan is where O(collection) is unavoidable. A per-key read is not —
-// routing it through findDS made hget/hexists/hdel/hsetnx cost a full
-// collection scan + N CBOR decodes (measured ~10ms p50 at 2,500 rows vs ~1ms
-// for the atomic write path).
-
-// scopedDoc fetches the row stored under key and applies the owner predicate
-// to it. Absent and foreign-owned are deliberately indistinguishable: both
-// report ok=false, so no caller can probe another tenant's ids. The scope is
-// the server-derived {ownerField: claim} — never client input.
-func (c *Collection[K, V]) scopedDoc(ctx context.Context, ds, key string, scope M) (v V, ok bool, err error) {
-	raw, err := c.backend(ds).get(ctx, c.coll, key)
-	if err != nil {
-		if errors.Is(err, ErrNoDoc) {
-			return v, false, nil
-		}
-		return v, false, err
-	}
-	m, err := decodeDoc(raw)
-	if err != nil {
-		return v, false, err
-	}
-	for k, want := range scope {
-		if fmt.Sprint(m[k]) != fmt.Sprint(want) {
-			return v, false, nil // foreign-owned: same as absent
-		}
-	}
-	v, err = c.decodeAt(raw, key)
-	return v, err == nil, err
-}
-
-func (c *Collection[K, V]) HttpGetScoped(ctx context.Context, ds, key string, scope M) (any, error) {
-	v, ok, err := c.scopedDoc(ctx, ds, key, scope)
+	opt.Limit = min(opt.Limit, maxLimit)
+	rows, err := b.find(ctx, c.coll, safe, opt, s)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return nil, ErrNoDoc
-	}
-	return v, nil
+	return c.documents(rows, len(opt.Projection) > 0)
 }
 
-func (c *Collection[K, V]) HttpExistsScoped(ctx context.Context, ds, key string, scope M) (bool, error) {
-	_, ok, err := c.scopedDoc(ctx, ds, key, scope)
-	return ok, err
+// statement reads the SQL text: ?q=, a JSON body {"sql":"..."}, or the bare body.
+func (r *HttpReq) statement() string {
+	if q := r.Query.Get("q"); q != "" {
+		return q
+	}
+	var wrapper struct {
+		SQL string `json:"sql"`
+	}
+	if json.Unmarshal(r.Body, &wrapper) == nil && wrapper.SQL != "" {
+		return wrapper.SQL
+	}
+	return string(r.Body)
 }
 
-func (c *Collection[K, V]) HttpSetScoped(ctx context.Context, ds, key string, params M, scope M) error {
-	// scope is the server-derived owner predicate {ownerField: ownerVal} from the
-	// verified JWT. Force it onto the document (non-forgeable: it overwrites
-	// anything the client supplied), then write atomically: putScoped upserts
-	// only the caller's own row and rejects a foreign-owned id with ErrForbidden.
-	var ownerField, ownerVal string
-	for k, v := range scope {
-		ownerField, ownerVal = k, fmt.Sprint(v)
-		params[k] = v
-	}
-	v, err := c.valueFromParams(params)
-	if err != nil {
-		return err
-	}
-	doc, err := c.encode(v)
-	if err != nil {
-		return err
-	}
-	return c.backend(ds).putScoped(ctx, c.coll, key, doc, ownerField, ownerVal)
-}
-
-func (c *Collection[K, V]) HttpDelScoped(ctx context.Context, ds, key string, scope M) error {
-	_, ok, err := c.scopedDoc(ctx, ds, key, scope)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return ErrForbidden // not owned by caller (or absent)
-	}
-	_, err = c.backend(ds).del(ctx, c.coll, []string{key})
-	return err
-}
-
-// HttpSetNXScoped atomically inserts only if the key is absent.
-// If the key already exists (owned by anyone), returns {inserted: false}
-// without error — uniform non-leakage semantics matching the TS side.
-func (c *Collection[K, V]) HttpSetNXScoped(ctx context.Context, ds, key string, params M, scope M) (bool, error) {
-	// First check: does the key exist under this scope?
-	exists, err := c.HttpExistsScoped(ctx, ds, key, scope)
-	if err != nil {
-		return false, err
-	}
-	// Key exists under this scope — caller already owns it
-	if exists {
-		return false, nil
-	}
-	// Key doesn't exist under this scope. Decode + insert.
-	// Force scope onto the document so the inserted row is owned.
-	var ownerField, ownerVal string
-	for k, v := range scope {
-		ownerField, ownerVal = k, fmt.Sprint(v)
-		params[k] = v
-	}
-	v, err := c.valueFromParams(params)
-	if err != nil {
-		return false, err
-	}
-	doc, err := c.encode(v)
-	if err != nil {
-		return false, err
-	}
-	err = c.backend(ds).putScoped(ctx, c.coll, key, doc, ownerField, ownerVal)
-	if err != nil {
-		// ErrForbidden means the key exists under a different owner.
-		// Return inserted=false to align with TS (no error, no existence leak).
-		if errors.Is(err, ErrForbidden) {
-			return false, nil
+// HttpWatch implements HttpWatcher.
+func (c *Collection[K, V]) HttpWatch(ctx context.Context, r *HttpReq, ready func(), emit func(op, id string, doc any) error) error {
+	return c.backendRaw(r.DS).watch(ctx, c.coll, r.Scope, ready, func(ev changeEvent) error {
+		if ev.doc == "" {
+			return emit(ev.op, ev.id, nil)
 		}
-		return false, err
-	}
-	return true, nil
-}
-
-// ---- batch + query extras ----
-
-func (c *Collection[K, V]) HttpMSet(ctx context.Context, ds string, items map[string]M, scope M) error {
-	b := c.backend(ds)
-	if len(scope) > 0 {
-		// scoped: each row must be the caller's own -> atomic putScoped per item.
-		var ownerField string
-		var ownerVal any
-		for k, v := range scope {
-			ownerField, ownerVal = k, v
-		}
-		for id, fields := range items {
-			if fields == nil {
-				fields = M{}
-			}
-			fields[ownerField] = ownerVal // force owner (non-forgeable)
-			v, err := c.valueFromParams(fields)
-			if err != nil {
-				return err
-			}
-			doc, err := c.encode(v)
-			if err != nil {
-				return err
-			}
-			if err := b.putScoped(ctx, c.coll, id, doc, ownerField, fmt.Sprint(ownerVal)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	ids := make([]string, 0, len(items))
-	docs := make([][]byte, 0, len(items))
-	for id, fields := range items {
-		v, err := c.valueFromParams(fields)
+		doc, err := c.document(ev.doc, ev.id)
 		if err != nil {
-			return err
+			doc = nil // still announce the change; the reader can fetch it
 		}
-		doc, err := c.encode(v)
-		if err != nil {
-			return err
-		}
-		ids = append(ids, id)
-		docs = append(docs, doc)
-	}
-	return b.putMany(ctx, c.coll, ids, docs)
-}
-
-func (c *Collection[K, V]) HttpMGet(ctx context.Context, ds string, scope M, keys ...string) (any, error) {
-	docs, err := c.backend(ds).getMany(ctx, c.coll, keys)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]any, len(keys))
-	for i, raw := range docs {
-		if raw == nil {
-			continue // missing -> null
-		}
-		if len(scope) > 0 {
-			// scoped: a requested row the caller does not own reads as null,
-			// exactly like a missing one (same non-leakage rule as hget).
-			m, derr := decodeDoc(raw)
-			if derr != nil {
-				return nil, derr
-			}
-			owned := true
-			for k, want := range scope {
-				if fmt.Sprint(m[k]) != fmt.Sprint(want) {
-					owned = false
-					break
-				}
-			}
-			if !owned {
-				continue // foreign -> null
-			}
-		}
-		if v, derr := c.decodeAt(raw, keys[i]); derr == nil {
-			out[i] = v
-		}
-	}
-	return out, nil
-}
-
-func (c *Collection[K, V]) HttpCount(ctx context.Context, ds string, filter M, scope M) (int64, error) {
-	merged := mergeScope(filter, scope)
-	if len(merged) == 0 {
-		return c.backend(ds).count(ctx, c.coll)
-	}
-	safe, err := SanitizeFilter(merged)
-	if err != nil {
-		return 0, err
-	}
-	return c.backend(ds).countFilter(ctx, c.coll, safe)
-}
-
-func (c *Collection[K, V]) HttpFindOne(ctx context.Context, ds string, filter M, scope M) (any, error) {
-	vs, err := c.findDS(ctx, ds, mergeScope(filter, scope), FindOpt{Limit: 1})
-	if err != nil {
-		return nil, err
-	}
-	if len(vs) == 0 {
-		return nil, ErrNoDoc
-	}
-	return vs[0], nil
-}
-
-func (c *Collection[K, V]) HttpWatch(ctx context.Context, ds string, scope M, emit func(op, id string, doc any) error) error {
-	return c.backend(ds).watch(ctx, c.coll, scope, func(op, id string, raw []byte) error {
-		var doc any
-		if raw != nil {
-			if d, derr := c.decodeAt(raw, id); derr == nil {
-				doc = d
-			}
-		}
-		return emit(op, id, doc)
+		return emit(ev.op, ev.id, doc)
 	})
-}
-
-// mergeScope ANDs a mandatory scope predicate with a caller filter so the scope
-// cannot be widened by the caller.
-func mergeScope(filter, scope M) M {
-	if len(scope) == 0 {
-		return filter
-	}
-	if len(filter) == 0 {
-		return scope
-	}
-	return M{"$and": []any{scope, filter}}
-}
-
-// ----------------------------------------------------------------------------
-// Owner scope policy (row-level isolation).
-//
-// redisdb got per-user isolation for free from key naming (userInfo<uid>), at
-// the cost of the caller remembering to name keys that way. dopdb keeps the
-// isolation explicit instead: a collection declares which document field carries
-// the owner and which JWT claim supplies the value, and the HTTP layer injects
-// {field: claim} into every collection-wide read, with no way for the client to
-// widen it. For the non-Hash collection types — where a native list or set has
-// no document to hold an owner field — the same predicate is enforced against
-// the collection's owner index (kvrocks.go).
-// ----------------------------------------------------------------------------
-
-type scopePolicy struct {
-	field string // bson/json field on the document, e.g. "owner"
-	claim string // JWT claim name, e.g. "uid"
-}
-
-var (
-	ownerScopes   = map[string]scopePolicy{}
-	ownerScopesMu sync.RWMutex
-)
-
-// SetOwnerScope declares that collection coll is row-isolated: collection-wide
-// reads are filtered to documents whose docField equals the caller's jwtClaim.
-func SetOwnerScope(coll, docField, jwtClaim string) {
-	ownerScopesMu.Lock()
-	defer ownerScopesMu.Unlock()
-	ownerScopes[coll] = scopePolicy{field: docField, claim: jwtClaim}
-}
-
-// OwnerScope returns the mandatory filter for coll given the caller's claims, or
-// nil if the collection is not scoped. Returns (nil, false) if scoped but the
-// required claim is absent — callers MUST treat that as "deny".
-func OwnerScope(coll string, claims map[string]any) (scope M, ok bool) {
-	ownerScopesMu.RLock()
-	p, scoped := ownerScopes[coll]
-	ownerScopesMu.RUnlock()
-	if !scoped {
-		return nil, true // not scoped: no predicate required
-	}
-	v, present := claims[p.claim]
-	if !present {
-		return nil, false // scoped but unauthenticated -> deny
-	}
-	return M{p.field: v}, true
-}
-
-// IsOwnerScoped reports whether coll has a row-isolation policy.
-func IsOwnerScoped(coll string) bool {
-	ownerScopesMu.RLock()
-	defer ownerScopesMu.RUnlock()
-	_, ok := ownerScopes[coll]
-	return ok
-}
-
-// ---- Hash scan/sample HTTP handlers ----------------------------------------
-
-// HttpRandField returns up to count random field keys (Redis HRANDFIELD).
-func (c *Collection[K, V]) HttpRandField(ctx context.Context, ds string, count int, scope M) (any, error) {
-	ids, err := c.backend(ds).sample(ctx, c.coll, count, scope)
-	if err != nil {
-		return nil, err
-	}
-	return c.idsToKeys(ids)
-}
-
-// HttpScan paginates keys + values (Redis HSCAN). Returns {cursor, keys, values}.
-func (c *Collection[K, V]) HttpScan(ctx context.Context, ds, match string, cursor string, count int64, scope M) (any, error) {
-	ids, docs, next, err := c.backend(ds).scan(ctx, c.coll, match, cursor, count, scope)
-	if err != nil {
-		return nil, err
-	}
-	keys, err := c.keysFromIDs(ids)
-	if err != nil {
-		return nil, err
-	}
-	vals := make([]V, len(docs))
-	for i := range docs {
-		if vals[i], err = c.decodeAt(docs[i], ids[i]); err != nil {
-			return nil, fmt.Errorf("dopdb: decode %s[%s]: %w", c.coll, ids[i], err)
-		}
-	}
-	return map[string]any{"cursor": next, "keys": keys, "values": vals}, nil
-}
-
-// HttpScanNoValues paginates keys only (Redis HSCAN NOVALUES). Returns {cursor, keys}.
-func (c *Collection[K, V]) HttpScanNoValues(ctx context.Context, ds, match string, cursor string, count int64, scope M) (any, error) {
-	ids, _, next, err := c.backend(ds).scan(ctx, c.coll, match, cursor, count, scope)
-	if err != nil {
-		return nil, err
-	}
-	keys, err := c.keysFromIDs(ids)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"cursor": next, "keys": keys}, nil
 }

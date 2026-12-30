@@ -1,0 +1,14 @@
+{
+  "claims": { "uid": "alice", "num": 1000000, "big": "9007199254740993", "empty": "", "no": null, "flag": true, "sub_1": "s1" },
+  "keys": [
+    ["plain", "plain"], ["@uid", "alice"], ["@num", "1000000"], ["@sub_1", "s1"],
+    ["note:@uid", "note:alice"], ["@uid:settings", "alice:settings"], ["@uid/@num", "alice/1000000"], ["a-@uid-b", "a-alice-b"],
+    ["ana@example.com", "ana@example.com"], ["ana@uid", "ana@uid"], ["user:ana@example.com", "user:ana@example.com"],
+    ["@", "@"], ["a @ b", "a @ b"], ["@1", "@1"], ["@@uid", "@alice"], ["价格@uid", "价格alice"]
+  ],
+  "refused": ["@nobody", "x:@nobody", "@empty", "@no", "@flag"],
+  "identity": [
+    ["\"alice\"", "alice"], ["\"\"", null], ["null", null], ["true", null], ["[1]", null], ["{\"a\":1}", null],
+    ["42", "42"], ["\"42\"", "42"], ["1000000", "1000000"], ["1e6", "1000000"], ["-7", "-7"], ["1.5", "1.5"], ["1e21", "1000000000000000000000"], ["0.0000001", "0.0000001"]
+  ]
+}

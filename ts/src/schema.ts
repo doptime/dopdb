@@ -11,13 +11,17 @@
 // The same object is imported by the browser (→ fetch) and the server (→ KVRocks);
 // it is never redefined and never generated.
 
+import { All, type Kind } from "./commands.js";
 import { ValidationError, type FieldIssue } from "./errors.js";
+import { nameProblem } from "./layout.js";
+
+export * from "./commands.js";
 
 // ----------------------------------------------------------------------------
 // Field rules (the runtime descriptor) + Field builder (carries the TS type)
 // ----------------------------------------------------------------------------
 
-export type FieldKind = "string" | "number" | "boolean" | "date";
+export type FieldKind = "string" | "number" | "boolean" | "date" | "array" | "object" | "any";
 
 export interface FieldRules {
   kind: FieldKind;
@@ -38,7 +42,9 @@ export interface FieldRules {
   max?: number;
   pattern?: string; // RegExp source (string fields)
   enumVals?: readonly unknown[];
-  ttl?: number; // date fields: expire documents this many seconds after the value
+  int?: boolean; // number: integers only
+  item?: Field<any, any, any>; // array: the element
+  shape?: Shape; // object: the members
 }
 
 function base(kind: FieldKind): FieldRules {
@@ -128,19 +134,23 @@ export class Field<TOut, Opt extends boolean = false, Srv extends boolean = fals
   enum<E extends TOut>(...vals: E[]): Field<E, Opt, Srv> {
     return this.next({ enumVals: vals });
   }
-  /** TTL: documents expire `seconds` after this date field's value. Implies an
-   * index on the field. Only meaningful for `f.date()`. */
-  ttl(seconds: number): this {
-    return this.next({ ttl: seconds, index: this.rules.index || "asc" });
-  }
 }
 
-/** Field factory. `f.string()`, `f.number()`, `f.bool()`, `f.date()`. */
+/** Field factory. */
 export const f = {
   string: () => new Field<string>(base("string")),
   number: () => new Field<number>(base("number")),
+  /** A number that must be an integer (a Go int field cannot hold 1.5). */
+  int: () => new Field<number>({ ...base("number"), int: true }),
   bool: () => new Field<boolean>(base("boolean")),
+  /** An instant. On the wire it is an RFC 3339 string; the client gives you a Date. */
   date: () => new Field<Date>(base("date")),
+  /** A list: `f.array(f.string())`. */
+  array: <T>(item: Field<T, any, any>) => new Field<T[]>({ ...base("array"), item }),
+  /** A nested object: `f.object({ city: f.string(), zip: f.string().optional() })`. */
+  object: <S extends Shape>(shape: S) => new Field<InferShape<S>>({ ...base("object"), shape }),
+  /** Any JSON value, not validated: `f.any<Settings>()`. */
+  any: <T = unknown>() => new Field<T>(base("any")),
 };
 
 // ----------------------------------------------------------------------------
@@ -149,91 +159,12 @@ export const f = {
 
 export type Shape = Record<string, Field<any, any, any>>;
 
-// ---- HTTP permission bitmask (mirrors Go dopdb.Perm) -----------------------
-// One bit per command in the closed vocabulary; use with collection.httpOn().
-export const HGet = 1n << 0n;
-export const HSet = 1n << 1n;
-export const HSetNX = 1n << 2n;
-export const HDel = 1n << 3n;
-export const Del = 1n << 4n;
-export const HExists = 1n << 5n;
-export const HGetAll = 1n << 6n;
-export const HKeys = 1n << 7n;
-export const HVals = 1n << 8n;
-export const HLen = 1n << 9n;
-export const HIncrBy = 1n << 10n;
-export const HIncrByFloat = 1n << 11n;
-export const HMSet = 1n << 12n;
-export const HMGet = 1n << 13n;
-export const Count = 1n << 14n;
-export const Find = 1n << 15n;
-export const FindOne = 1n << 16n;
-export const Watch = 1n << 17n;
-export const HScan = 1n << 18n;
-export const HScanNoValues = 1n << 19n;
-export const HRandField = 1n << 20n;
-export const StrGet = 1n << 21n;
-export const StrSet = 1n << 22n;
-export const StrSetAll = 1n << 23n;
-export const StrGetAll = 1n << 24n;
-export const StrDel = 1n << 25n;
-export const SAdd = 1n << 26n;
-export const SRem = 1n << 27n;
-export const SMembers = 1n << 28n;
-export const SIsMember = 1n << 29n;
-export const SCard = 1n << 30n;
-export const LPush = 1n << 31n;
-export const RPush = 1n << 32n;
-export const LPop = 1n << 33n;
-export const RPop = 1n << 34n;
-export const LRange = 1n << 35n;
-export const LLen = 1n << 36n;
-export const LIndex = 1n << 37n;
-export const LSet = 1n << 38n;
-export const LRem = 1n << 39n;
-export const LTrim = 1n << 40n;
-export const LInsertBefore = 1n << 41n;
-export const LInsertAfter = 1n << 42n;
-export const ZAdd = 1n << 43n; export const ZRem = 1n << 44n; export const ZScore = 1n << 45n;
-export const ZCard = 1n << 46n; export const ZCount = 1n << 47n; export const ZIncrBy = 1n << 48n;
-export const ZRange = 1n << 49n; export const ZRevRange = 1n << 50n;
-export const ZRangeByScore = 1n << 51n; export const ZRevRangeByScore = 1n << 52n;
-export const ZRank = 1n << 53n; export const ZRevRank = 1n << 54n;
-export const ZPopMin = 1n << 55n; export const ZPopMax = 1n << 56n;
-export const ZRemRangeByRank = 1n << 57n; export const ZRemRangeByScore = 1n << 58n;
-/** SQL is appended, never inserted: bit values are persisted by the Go
- * Permissions.SaveJSON, so renumbering would silently re-grant commands. */
-export const SQL = 1n << 59n;
-/** Every non-mutating command. */
-export const ReadOnly =
-  HGet | HExists | HGetAll | HKeys | HVals | HLen | HMGet | Count | Find | FindOne | Watch | SQL | HScan | HScanNoValues | HRandField | StrGet | StrGetAll | SMembers | SIsMember | SCard | LRange | LLen | LIndex | ZScore | ZCard | ZCount | ZRange | ZRevRange | ZRangeByScore | ZRevRangeByScore | ZRank | ZRevRank;
-/** Every mutating command. */
-export const Writes = StrSet | StrSetAll | StrDel | LPush | RPush | LPop | RPop | LSet | LRem | LTrim | LInsertBefore | LInsertAfter | SAdd | SRem | HSet | HSetNX | HDel | Del | HIncrBy | HIncrByFloat | HMSet | ZAdd | ZRem | ZIncrBy | ZPopMin | ZPopMax | ZRemRangeByRank | ZRemRangeByScore;
-/** Everything — the httpOn() debug default. */
-export const All = ReadOnly | Writes;
-/** doptime-compatible alias for All. */
-export const HashAll = All;
-/** Map an HTTP command string (upper-case) to its Perm bit. */
-export const CMD_BIT: Record<string, bigint> = {
-  HGET: HGet, HSET: HSet, HSETNX: HSetNX, HDEL: HDel, DEL: Del, HEXISTS: HExists,
-  HGETALL: HGetAll, HKEYS: HKeys, HVALS: HVals, HLEN: HLen, HINCRBY: HIncrBy,
-  HINCRBYFLOAT: HIncrByFloat, HMSET: HMSet, HMGET: HMGet, COUNT: Count, FIND: Find,
-  FINDONE: FindOne, WATCH: Watch, SQL: SQL,
-  HSCAN: HScan, HSCANNOVALUES: HScanNoValues, HRANDFIELD: HRandField,
-  STRGET: StrGet, STRSET: StrSet, STRSETALL: StrSetAll, STRGETALL: StrGetAll, STRDEL: StrDel,
-  SADD: SAdd, SREM: SRem, SMEMBERS: SMembers, SISMEMBER: SIsMember, SCARD: SCard,
-  LPUSH: LPush, RPUSH: RPush, LPOP: LPop, RPOP: RPop, LRANGE: LRange, LLEN: LLen, LINDEX: LIndex,
-  LSET: LSet, LREM: LRem, LTRIM: LTrim, LINSERTBEFORE: LInsertBefore, LINSERTAFTER: LInsertAfter,
-  ZADD: ZAdd, ZREM: ZRem, ZSCORE: ZScore, ZCARD: ZCard, ZCOUNT: ZCount, ZINCRBY: ZIncrBy,
-  ZRANGE: ZRange, ZREVRANGE: ZRevRange, ZRANGEBYSCORE: ZRangeByScore, ZREVRANGEBYSCORE: ZRevRangeByScore,
-  ZRANK: ZRank, ZREVRANK: ZRevRank, ZPOPMIN: ZPopMin, ZPOPMAX: ZPopMax,
-  ZREMRANGEBYRANK: ZRemRangeByRank, ZREMRANGEBYSCORE: ZRemRangeByScore,
-};
-
 export interface CollectionOpts {
   name?: string; // collection name (defaults to the variable name via define())
   ownerField?: string; // row-level owner scope field
   db?: string; // non-default datasource/database
+  kind?: Kind; // the Redis type behind it (default "hash")
+  item?: Field<any, any, any>; // String/List/Set: the element's rules
   httpPerm?: bigint; // HTTP command bitmask declared by .httpOn() (mirrors Go dopdb.Perm)
 }
 
@@ -241,33 +172,67 @@ export class Collection<S extends Shape> {
   readonly shape: S;
   readonly opts: CollectionOpts;
   constructor(shape: S, opts: CollectionOpts = {}) {
+    const why = opts.name === undefined ? null : nameProblem(opts.name);
+    if (why) throw new Error(`dopdb: ${why}`);
     this.shape = shape;
     this.opts = opts;
   }
-  named(name: string): Collection<S> {
-    return new Collection(this.shape, { ...this.opts, name });
+  private with(patch: CollectionOpts): this {
+    // the same class, so a List collection is still one after .named()
+    return new (this.constructor as new (s: S, o: CollectionOpts) => this)(this.shape, { ...this.opts, ...patch });
   }
-  inDb(db: string): Collection<S> {
-    return new Collection(this.shape, { ...this.opts, db });
+  /** Name it: the public API name and the storage name. No ':', '@', '/', whitespace or
+   * glob characters. */
+  named(name: string): this {
+    return this.with({ name });
+  }
+  inDb(db: string): this {
+    return this.with({ db });
   }
   /** Declare row-level ownership: every read/write is filtered by
    * `field == <caller's claim>`, so users only ever see their own rows. */
-  ownerScope(field: keyof S & string): Collection<S> {
-    return new Collection(this.shape, { ...this.opts, ownerField: field });
+  ownerScope(field: keyof S & string): this {
+    return this.with({ ownerField: field });
   }
   /** Expose this collection over HTTP and declare which commands the client may
    * call — doptime/redisdb style. No arguments enables EVERYTHING (the debug
    * default); tighten later, e.g. `.httpOn(HGet | HGetAll | HSet | HDel)` or
    * `.httpOn(ReadOnly)`. Mirrors the Go `Collection.HttpOn(...dopdb.Perm)`. */
-  httpOn(...perms: bigint[]): Collection<S> {
+  httpOn(...perms: bigint[]): this {
     const p = perms.length ? perms.reduce((a, b) => a | b, 0n) : All;
-    return new Collection(this.shape, { ...this.opts, httpPerm: p });
+    return this.with({ httpPerm: p });
   }
 }
 
 export function collection<S extends Shape>(shape: S): Collection<S> {
   return new Collection(shape);
 }
+
+/** A String, List, Set or ZSet collection: one native Redis value per key. `E` is the
+ * element type. Declared with strings() / lists() / sets() / zsets(). */
+export class Entries<K extends Exclude<Kind, "hash">, E> extends Collection<{}> {
+  declare readonly __kind: K;
+  declare readonly __item: E;
+  /** The JWT claim that owns the entries; see scopedBy. */
+  get claim(): string | undefined { return this.opts.ownerField; }
+  /** Give every caller a private key space, named by a verified JWT claim: with
+   * `.scopedBy("@uid")`, "inbox" is a different key for each user. */
+  scopedBy(claim: string): this {
+    return new Entries({}, { ...this.opts, ownerField: claim.replace(/^@/, "") }) as unknown as this;
+  }
+}
+
+const entries = <K extends Exclude<Kind, "hash">, E>(kind: K, item?: Field<E, any, any>) =>
+  new Entries<K, E>({}, { kind, item });
+
+/** One value per key, with an optional expiry: `strings(f.object({ theme: f.string() }))`. */
+export const strings = <E = unknown>(item?: Field<E, any, any>) => entries<"string", E>("string", item);
+/** One list per key. */
+export const lists = <E = unknown>(item?: Field<E, any, any>) => entries<"list", E>("list", item);
+/** One set per key. */
+export const sets = <E = unknown>(item?: Field<E, any, any>) => entries<"set", E>("set", item);
+/** One sorted set of strings per key. */
+export const zsets = () => entries<"zset", string>("zset");
 
 // ----------------------------------------------------------------------------
 // Type inference (the z.infer analogue) — zero codegen
@@ -295,10 +260,11 @@ type InReqKeys<S extends Shape> = Exclude<keyof S, InOptKeys<S>>;
 
 type Pretty<T> = { [K in keyof T]: T[K] } & {};
 
+type InferShape<S extends Shape> = Pretty<
+  { [K in ReqKeys<S>]: TypeOf<S[K]> } & { [K in OptKeys<S>]?: TypeOf<S[K]> }>;
+
 /** The stored / returned document type (all non-optional fields present). */
-export type Infer<C> = C extends Collection<infer S>
-  ? Pretty<{ [K in ReqKeys<S>]: TypeOf<S[K]> } & { [K in OptKeys<S>]?: TypeOf<S[K]> }>
-  : never;
+export type Infer<C> = C extends Collection<infer S> ? InferShape<S> : never;
 
 /** The write input type (server-filled fields like @-bound owner are optional). */
 export type InferInput<C> = C extends Collection<infer S>
@@ -330,10 +296,8 @@ function uuid(): string {
 export function resolveToken(tok: unknown, ctx: Record<string, unknown> | undefined): unknown {
   if (typeof tok !== "string" || !tok.startsWith("@")) return tok;
   if (tok === "@uuid") return uuid();
-  if (tok.startsWith("@nanoid")) {
-    const n = parseInt(tok.slice("@nanoid".length), 10);
-    return nanoid(Number.isFinite(n) && n > 0 ? n : 21);
-  }
+  const nano = /^@nanoid(\d*)$/.exec(tok);
+  if (nano) return nanoid(Math.min(Number(nano[1]) || 21, 256));
   // any other @name resolves from the request context (claims + server context)
   return ctx?.[tok.slice(1)];
 }
@@ -350,6 +314,54 @@ function applyStringMods(rules: FieldRules, v: unknown): unknown {
   if (rules.uppercase) s = s.toUpperCase();
   if (rules.title) s = s.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase());
   return s;
+}
+
+/** Read an instant: a Date, RFC 3339, or a bare date (midnight UTC); null for anything
+ * else. Date.parse alone accepts "1" and rolls February 30 over into March. */
+export function toDate(v: unknown): Date | null {
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v;
+  if (typeof v !== "string" || !/^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d))?$/.test(v)) return null;
+  const d = new Date(v), day = v.slice(0, 10), t = new Date(day);
+  if (Number.isNaN(d.getTime()) || Number.isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== day) return null;
+  return d;
+}
+
+/** Turn the date strings of a JSON value into Dates, following the field's declaration.
+ * Input is not modified. A string that is not a date is left for validation to report. */
+export function reviveDates(rules: FieldRules, v: unknown): unknown {
+  if (isAbsent(v)) return v;
+  if (rules.kind === "date") return toDate(v) ?? v;
+  if (rules.kind === "array" && Array.isArray(v)) return v.map((e) => reviveDates(rules.item!.rules, e));
+  if (rules.kind === "object" && typeof v === "object" && !Array.isArray(v)) return reviveShape(rules.shape!, v as Record<string, unknown>);
+  return v;
+}
+
+export function reviveShape(shape: Shape, v: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...v };
+  for (const [k, field] of Object.entries(shape)) if (k in out) out[k] = reviveDates(field.rules, out[k]);
+  return out;
+}
+
+/** Why a dot path of a collection cannot hold a number (or this one), or null. A field the
+ * schema does not mention is not its business. */
+export function numberProblem(shape: Shape, path: string, v: number | bigint): string | null {
+  const [head, ...rest] = path.split(".");
+  const rules = Object.hasOwn(shape, head) ? shape[head].rules : undefined;
+  if (!rules || rules.kind === "any") return null;
+  if (rest.length > 0) return rules.kind === "object" ? numberProblem(rules.shape!, rest.join("."), v) : `passes through a ${rules.kind}`;
+  if (rules.kind !== "number") return `is declared as a ${rules.kind}`;
+  return rules.int && typeof v === "number" && !Number.isInteger(v) ? "is declared as an integer" : null;
+}
+
+/** Validate one element of a String/List/Set collection; returns it with dates revived. */
+export function checkItem(coll: Collection<any>, v: unknown): unknown {
+  const rules = coll.opts.item?.rules;
+  if (!rules) return v;
+  const x = reviveDates(rules, v);
+  const issues: FieldIssue[] = [];
+  checkField("value", rules, x, issues);
+  if (issues.length) throw new ValidationError(issues);
+  return x;
 }
 
 function isAbsent(v: unknown): boolean {
@@ -371,6 +383,18 @@ function checkField(name: string, rules: FieldRules, v: unknown, issues: FieldIs
     return; // absent → nothing more to check
   }
   switch (rules.kind) {
+    case "array":
+      if (!Array.isArray(v)) return add("must be a list");
+      if (rules.min !== undefined && v.length < rules.min) add(`must have at least ${rules.min} items`);
+      if (rules.max !== undefined && v.length > rules.max) add(`must have at most ${rules.max} items`);
+      v.forEach((e, i) => checkField(`${name}.${i}`, rules.item!.rules, e, issues));
+      break;
+    case "object":
+      if (typeof v !== "object" || Array.isArray(v) || v instanceof Date) return add("must be an object");
+      for (const [k, sub] of Object.entries(rules.shape!)) {
+        checkField(`${name}.${k}`, sub.rules, (v as Record<string, unknown>)[k], issues);
+      }
+      break;
     case "string":
       if (typeof v !== "string") return add("must be a string");
       if (rules.required && v.length === 0) add("must not be empty");
@@ -379,7 +403,8 @@ function checkField(name: string, rules: FieldRules, v: unknown, issues: FieldIs
       if (rules.pattern && !new RegExp(rules.pattern).test(v)) add("has an invalid format");
       break;
     case "number":
-      if (typeof v !== "number" || Number.isNaN(v)) return add("must be a number");
+      if (typeof v !== "number" || !Number.isFinite(v)) return add("must be a number");
+      if (rules.int && !Number.isInteger(v)) return add("must be an integer");
       if (rules.min !== undefined && v < rules.min) add(`must be ≥ ${rules.min}`);
       if (rules.max !== undefined && v > rules.max) add(`must be ≤ ${rules.max}`);
       break;
@@ -387,7 +412,7 @@ function checkField(name: string, rules: FieldRules, v: unknown, issues: FieldIs
       if (typeof v !== "boolean") add("must be a boolean");
       break;
     case "date":
-      if (!(v instanceof Date) && typeof v !== "string") add("must be a date");
+      if (toDate(v) === null) add("must be a date (RFC 3339, e.g. 2026-01-31T09:00:00Z)");
       break;
   }
   if (rules.enumVals && !rules.enumVals.includes(v)) {
@@ -449,7 +474,10 @@ export function prepareWrite<S extends Shape>(
   const rc = side.ctx ?? side.claims; // resolution context (claims + server context)
   const http = rc !== undefined && side.trusted !== true;
   const full = http || side.trusted === true; // server-authoritative pass
-  const out: Record<string, unknown> = { ...input };
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new ValidationError([], "the value must be an object");
+  }
+  const out: Record<string, unknown> = reviveShape(coll.shape, input);
 
   for (const [name, field] of Object.entries(coll.shape)) {
     const rules = field.rules;
@@ -460,7 +488,10 @@ export function prepareWrite<S extends Shape>(
         if (isAbsent(v)) {
           throw new ValidationError([{ field: name, message: `missing context "${rules.bind}" for @-binding` }]);
         }
-        out[name] = v; // server-controlled: overwrite anything the client sent
+        // server-controlled: overwrite anything the client sent. A numeric claim still
+        // fits a string field, and a numeric string a number field.
+        out[name] = rules.kind === "string" && typeof v === "number" ? String(v)
+          : rules.kind === "number" && typeof v === "string" && v.trim() !== "" ? Number(v) : v;
       } else if (!side.trusted) {
         delete out[name]; // client may never set a bound field
       }
@@ -510,7 +541,9 @@ export interface FieldSpec {
   max?: number;
   pattern?: string;
   enumVals?: readonly unknown[];
-  ttl?: number;
+  int?: boolean;
+  item?: FieldSpec;
+  fields?: FieldSpec[];
 }
 
 export interface IndexSpec {
@@ -518,42 +551,36 @@ export interface IndexSpec {
   field: string;
   kind: "asc" | "desc" | "text";
   unique: boolean;
-  expireAfterSeconds?: number;
 }
 
 export interface CollectionSpec {
   name: string;
+  kind: Kind;
   db: string;
   ownerField?: string;
   fields: FieldSpec[];
   indexes: IndexSpec[];
 }
 
+function fieldSpec(name: string, r: FieldRules): FieldSpec {
+  const { item, shape, ...plain } = r;
+  return {
+    name, ...plain,
+    ...(item ? { item: fieldSpec("", item.rules) } : {}),
+    ...(shape ? { fields: Object.entries(shape).map(([k, x]) => fieldSpec(k, x.rules)) } : {}),
+  };
+}
+
 /** Emit the data spec for one collection (needs the resolved name). */
 export function specOf<S extends Shape>(name: string, coll: Collection<S>): CollectionSpec {
-  const fields: FieldSpec[] = [];
-  const indexes: IndexSpec[] = [];
-  for (const [fname, field] of Object.entries(coll.shape)) {
-    const r = field.rules;
-    fields.push({
-      name: fname, kind: r.kind, optional: r.optional, required: r.required,
-      unique: r.unique, index: r.index, trim: r.trim, lowercase: r.lowercase,
-      uppercase: r.uppercase, title: r.title, counter: r.counter,
-      createdAt: r.createdAt, updatedAt: r.updatedAt, bind: r.bind, default: r.default,
-      min: r.min, max: r.max, pattern: r.pattern, enumVals: r.enumVals, ttl: r.ttl,
-    });
-    if (r.ttl != null) {
-      indexes.push({ name: `${fname}_ttl`, field: fname, kind: "asc", unique: false, expireAfterSeconds: r.ttl });
-    } else if (r.unique || r.index) {
-      indexes.push({
-        name: `${fname}_idx`,
-        field: fname,
-        kind: r.index === "text" ? "text" : r.index === "desc" ? "desc" : "asc",
-        unique: r.unique,
-      });
-    }
-  }
-  return { name: coll.opts.name ?? name, db: coll.opts.db ?? "default", ownerField: coll.opts.ownerField, fields, indexes };
+  const fields = Object.entries(coll.shape).map(([k, x]) => fieldSpec(k, x.rules));
+  const indexes = fields.filter((x) => x.unique || x.index).map((x): IndexSpec => ({
+    name: `${x.name}_idx`, field: x.name, kind: x.index || "asc", unique: x.unique,
+  }));
+  return {
+    name: coll.opts.name ?? name, kind: coll.opts.kind ?? "hash", db: coll.opts.db ?? "default",
+    ownerField: coll.opts.ownerField, fields, indexes,
+  };
 }
 
 /** The whole schema as one data document: `{ version, collections }`. This is

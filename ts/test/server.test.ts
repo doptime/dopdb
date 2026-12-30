@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 
-import { f, collection, ReadOnly } from "../src/schema.js";
+import { f, collection, lists, strings, ReadOnly } from "../src/schema.js";
 import { defineApi, _clearApiRegistry } from "../src/api.js";
 import { serve, type DopdbServer } from "../src/server.js";
 import { clientDb } from "../src/client.js";
@@ -59,16 +59,8 @@ const schema = {
   })
     .named("notes")
     .ownerScope("owner"),
-  Slist: collection({
-    _id: f.string(),
-    items: f.string(),
-    owner: f.string().bind("@uid"),
-  }).named("slists").ownerScope("owner"),
-  Sstr: collection({
-    _id: f.string(),
-    v: f.string(),
-    owner: f.string().bind("@uid"),
-  }).named("sstrs").ownerScope("owner"),
+  Slist: lists(f.string()).named("slists").scopedBy("@uid"),
+  Sstr: strings(f.string()).named("sstrs").scopedBy("@uid"),
   Uniq: collection({
     _id: f.string(),
     email: f.string().unique(),
@@ -494,31 +486,28 @@ test("hincrby refuses a non-numeric field instead of overwriting it", { skip }, 
   assert.equal((await call("GET", "/api/hget/notes?f=typed", tokA)).body.n, 15);
 });
 
-// Redis deletes a list key when its last element goes, but the owner claim used
-// to survive — so the first user to touch a key name owned it forever and
-// everyone else got a permanent 403 for a key that did not exist.
-test("an owner claim is released when the key empties", { skip }, async () => {
+// Two users of a scoped list collection have two key spaces. In v0.2 they shared one and
+// the first to use a name owned it, which needed a claim, a release, a grace period and a
+// takeover to be right — and told bob, with a 403, that somebody has a list called "q".
+test("scoped entries are private: the same key name is a different list per user", { skip }, async () => {
   assert.equal((await call("POST", "/api/lpush/slists?f=q", tokA, { items: ["a"] })).status, 200);
-  // a live claim blocks another user
-  assert.equal((await call("POST", "/api/lpush/slists?f=q", tokB, { items: ["b"] })).status, 403);
-  // empty it, then the name is free
-  await call("POST", "/api/rpop/slists?f=q", tokA);
-  assert.equal((await call("POST", "/api/lpush/slists?f=q", tokB, { items: ["b"] })).status, 200,
-    "the freed key name is still owned by the previous user");
+  assert.equal((await call("POST", "/api/lpush/slists?f=q", tokB, { items: ["b"] })).status, 200);
+  assert.deepEqual((await call("GET", "/api/lrange/slists?f=q", tokA)).body, ["a"]);
+  assert.deepEqual((await call("GET", "/api/lrange/slists?f=q", tokB)).body, ["b"]);
+  assert.equal((await call("GET", "/api/lrange/slists?f=q")).status, 401);
 });
 
-// User entries and dopdb's bookkeeping share one keyspace, so an entry named
-// "__owner" resolved to the collection's isolation index. On KVRocks a SET over
-// a hash key converts the type rather than raising WRONGTYPE, so one such write
-// destroyed the index and broke every later scoped write in the collection.
-test("reserved key names are refused and the collection stays usable", { skip }, async () => {
-  for (const bad of ["__owner", "__events"]) {
-    const r = await call("POST", `/api/strset/sstrs?f=${bad}`, tokB, { v: "evil" });
-    assert.equal(r.status, 400, `strset ${bad} must be refused`);
+// Layout v1 kept bookkeeping beside user entries, so "__owner" WAS the isolation index and
+// had to be refused. In v2 no entry name can reach it.
+test("formerly reserved names are ordinary keys", { skip }, async () => {
+  for (const k of ["__owner", "__events", "a:__uniq:b", "*", "用户:1"]) {
+    const f = encodeURIComponent(k);
+    assert.equal((await call("POST", `/api/strset/sstrs?f=${f}`, tokB, { v: k })).status, 200, k);
+    assert.equal((await call("GET", `/api/strget/sstrs?f=${f}`, tokB)).body, k);
+    assert.equal((await call("GET", `/api/strget/sstrs?f=${f}`, tokA)).status, 404);
   }
-  // the isolation index survived: a normal scoped write still works
-  assert.equal((await call("POST", "/api/strset/sstrs?f=normal", tokA, { v: "ok" })).status, 200);
-  assert.equal((await call("GET", "/api/strget/sstrs?f=normal", tokA)).status, 200);
+  assert.equal(Object.keys((await call("GET", "/api/strgetall/sstrs", tokB)).body).length, 5);
+  assert.deepEqual((await call("GET", "/api/strgetall/sstrs", tokA)).body, {});
 });
 
 // ---- httpOn permission gate (Task 2) ----------------------------------------

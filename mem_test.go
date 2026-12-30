@@ -22,7 +22,8 @@ func TestMemoryBoundOnSortedQuery(t *testing.T) {
 	applyPoolDefaults(opt)
 	cl := redis.NewClient(opt)
 	defer cl.Close()
-	ns := "memtest"
+	ns := testNamespace("mem")
+	defer dropNamespace(cl, ns)
 	ds := NewDatasources()
 	ds.Add("default", cl, ns)
 	SetDatasources(ds)
@@ -31,7 +32,7 @@ func TestMemoryBoundOnSortedQuery(t *testing.T) {
 	c := New[string, *benchDoc](WithCollection("mc"))
 	ctx := context.Background()
 	const n = 20000
-	if cnt, _ := cl.HLen(ctx, ns+":mc").Result(); cnt < n {
+	if cnt, _ := cl.HLen(ctx, ns+":h:mc").Result(); cnt < n {
 		m := map[string]*benchDoc{}
 		for i := 0; i < n; i++ {
 			m[fmt.Sprintf("k%06d", i)] = &benchDoc{Name: fmt.Sprintf("u%06d", i), Age: i % 90, Email: fmt.Sprintf("u%d@x.io", i), Tag: "t"}

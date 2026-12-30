@@ -1,7 +1,7 @@
 package dopdb
 
 import (
-	"fmt"
+	"math"
 	"strings"
 )
 
@@ -53,8 +53,12 @@ var forbiddenOps = map[string]bool{
 	"$merge": true, "$out": true, "$facet": true,
 }
 
-// SanitizeFilter validates a query filter, returning a safe copy or an error.
+// SanitizeFilter validates a query filter, returning a safe copy or an ErrInvalid.
 // The original is not mutated.
+//
+// It checks operands, not only names. {$regex: "("}, {$in: 3} or {$mod: [0, 1]} used to
+// pass here and then quietly match nothing — or, for a divisor of 0.5, panic. A filter
+// that cannot mean anything is answered with an error that says so.
 func SanitizeFilter(filter M) (M, error) {
 	if filter == nil {
 		return M{}, nil
@@ -70,7 +74,7 @@ const maxFilterDepth = 12
 
 func sanitizeDoc(v any, depth int) (any, error) {
 	if depth > maxFilterDepth {
-		return nil, fmt.Errorf("dopdb: filter nested too deeply (>%d)", maxFilterDepth)
+		return nil, invalid("filter nested too deeply (>%d)", maxFilterDepth)
 	}
 	switch t := v.(type) {
 	case M: // note: M is an alias of map[string]any, so this also covers plain maps
@@ -81,6 +85,9 @@ func sanitizeDoc(v any, depth int) (any, error) {
 			}
 			sv, err := sanitizeDoc(val, depth+1)
 			if err != nil {
+				return nil, err
+			}
+			if err := checkOperand(k, sv, t); err != nil {
 				return nil, err
 			}
 			out[k] = sv
@@ -97,25 +104,93 @@ func sanitizeDoc(v any, depth int) (any, error) {
 		}
 		return out, nil
 	default:
-		// scalar leaf (string/number/bool/nil/time/etc.) — safe as-is
-		return v, nil
+		return normalize(v), nil // scalar leaf
 	}
 }
 
 func checkKey(k string) error {
 	if !strings.HasPrefix(k, "$") {
-		// A normal field path. Disallow operator dollar signs hidden mid-path
-		// and the field-name injection vectors.
 		if strings.Contains(k, "$") {
-			return fmt.Errorf("dopdb: illegal field path %q", k)
+			return invalid("illegal field path %q", k)
 		}
 		return nil
 	}
 	if forbiddenOps[k] {
-		return fmt.Errorf("dopdb: operator %q is not permitted", k)
+		return invalid("operator %q is not permitted", k)
 	}
 	if !allowedQueryOps[k] {
-		return fmt.Errorf("dopdb: operator %q is not in the query allowlist", k)
+		return invalid("operator %q is not in the query allowlist", k)
 	}
 	return nil
+}
+
+// checkOperand rejects an operator whose operand cannot mean anything.
+func checkOperand(op string, v any, siblings M) error {
+	list, isList := v.([]any)
+	obj, isObj := v.(map[string]any)
+	bad := func(want string) error { return invalid("%s needs %s", op, want) }
+	switch op {
+	case "$and", "$or", "$nor":
+		for _, e := range list {
+			if _, ok := e.(map[string]any); !ok {
+				isList = false
+			}
+		}
+		if !isList {
+			return bad("a list of filters")
+		}
+	case "$in", "$nin", "$all":
+		if !isList {
+			return bad("a list")
+		}
+	case "$exists":
+		if _, ok := v.(bool); !ok {
+			return bad("true or false")
+		}
+	case "$size":
+		if _, ok := asFloat(v); !ok {
+			return bad("a number")
+		}
+	case "$type":
+		if s, ok := v.(string); !ok || !knownTypes[strings.ToLower(s)] {
+			return bad("a type name such as \"string\" or \"number\"")
+		}
+	case "$elemMatch":
+		if !isObj {
+			return bad("a filter")
+		}
+	case "$not":
+		if _, ok := operatorDoc(obj); !isObj || !ok {
+			return bad("an operator document such as {$gt: 3}")
+		}
+	case "$mod":
+		if len(list) == 2 {
+			div, ok1 := asFloat(list[0])
+			_, ok2 := asFloat(list[1])
+			if ok1 && ok2 && math.Trunc(div) != 0 {
+				return nil
+			}
+		}
+		return bad("[divisor, remainder] with a non-zero divisor")
+	case "$options":
+		s, ok := v.(string)
+		if _, has := siblings["$regex"]; !ok || !has || strings.Trim(s, "ims") != "" {
+			return bad("$regex beside it and only the flags i, m and s")
+		}
+	case "$regex":
+		pat, ok := v.(string)
+		if !ok || len(pat) > maxRegexLen {
+			return bad("a pattern of at most 512 bytes")
+		}
+		if compileRegex(pat, "") == nil {
+			return invalid("$regex %q is not a valid pattern (RE2 syntax: no lookaround, no backreferences)", pat)
+		}
+	}
+	return nil
+}
+
+var knownTypes = map[string]bool{
+	"number": true, "double": true, "int": true, "long": true, "decimal": true,
+	"bool": true, "boolean": true, "string": true, "array": true, "object": true,
+	"null": true, "date": true, "timestamp": true,
 }

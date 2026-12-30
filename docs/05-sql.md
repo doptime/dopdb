@@ -48,7 +48,7 @@ FROM <collection>
 | `col = v` · `!=` · `<>` · `<` · `<=` · `>` · `>=` | `$eq` `$ne` `$lt` `$lte` `$gt` `$gte` |
 | `col [NOT] IN (v, ...)` | `$in` / `$nin` |
 | `col [NOT] BETWEEN a AND b` | `{$gte, $lte}` |
-| `col [NOT] LIKE 'p'` · `ILIKE` | `$regex` (`%`→any run, `_`→one char); `ILIKE` adds `$options:"i"` |
+| `col [NOT] LIKE 'p'` · `ILIKE` | `$regex` over the whole value (`%`→any run, `_`→one character, line breaks included); `ILIKE` ignores case |
 | `col IS [NOT] NULL` | `null` / `{$ne: null}` |
 | `AND` · `OR` · `NOT` · `( ... )` | `$and` · `$or` · `$nor` |
 
@@ -84,7 +84,7 @@ Plus the usual: `SQL` is its own `Perm` bit, so a collection exposes it explicit
 
 ## Cost
 
-Identical to `FIND`, because it *is* `FIND`: **O(collection)**. `LIMIT 10` does not make the query cheap — every row is still read and filtered; the limit only bounds what comes back. `SELECT` on a large collection is a scan, and no `WHERE` clause changes that. See `01-data`.
+The same as `FIND`, because it *is* `FIND`. `WHERE _id = 'x'` and `_id IN (...)` go straight to the documents; an owner-scoped statement reads what the caller owns; anything else reads the collection, and `LIMIT` does not change that. See [`01-data.md`](./01-data.md).
 
 ## HTTP
 
@@ -128,4 +128,5 @@ Available on both the browser client (`clientDb`) and the trusted server db (`se
 
 - `sql_test.go` / `ts/test/sql.test.ts` — the compiler, case for case in both engines, plus proof that every compiled filter agrees with the query engine and passes the sanitizer. **No server needed.**
 - `httpserve/integration_test.go` — the FROM check, owner scope (including the OR-widening attempt), Hash-only rejection, and the limit clamp.
-- `httpserve/conformance_test.go` — `TestConformanceSQL` drives both engines with identical statements and diffs the results, including every rejection's status *and* error code.
+- `spec/vectors/sql.json` — statements and the filters they must become, run by both engines.
+- `httpserve/conformance_test.go` — `TestConformanceSQL` drives both engines with identical statements and compares the results.

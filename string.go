@@ -2,192 +2,192 @@ package dopdb
 
 import (
 	"context"
-	"errors"
+	"math"
+	"strings"
 	"time"
 )
 
 // ----------------------------------------------------------------------------
-// StringCollection — the Redis String key type, natively.
-//
-// Mongo stored {_id, v, owner?, expireAt?} and needed a TTL index to expire it.
-// KVRocks stores the CBOR-encoded value under <ns>:<coll>:<key> and expires it
-// with EXPIRE, so STRSET's expiration is the server's own TTL rather than a
-// background sweep of an index. Row isolation lives in the collection's owner
-// index (kvrocks.go) because a bare string has no field to put an owner in.
+// StringCollection — the Redis String type: one CBOR value per key, native TTL.
 // ----------------------------------------------------------------------------
 
-// StringCollection is the typed handle to a Redis-String collection.
-type StringCollection[K comparable] struct {
-	k keyspace
-}
+// StringCollection is the handle to a Redis-String collection.
+type StringCollection[K comparable] struct{ entries[K] }
 
 // NewString constructs a String collection. WithCollection names it.
 func NewString[K comparable](opts ...Option) *StringCollection[K] {
-	return &StringCollection[K]{k: newKeyspace("NewString", opts...)}
+	return &StringCollection[K]{newEntries[K]("NewString", KindString, opts)}
 }
 
-// Collection returns the collection name.
-func (s *StringCollection[K]) Collection() string { return s.k.coll }
-
-// HttpOn exposes this String collection over HTTP and declares its command set
-// (doptime HttpOn model). It registers the StringCollection itself, so the
-// dispatcher's StringAccessor assertion succeeds.
+// HttpOn exposes this collection over HTTP and declares its command set.
 func (s *StringCollection[K]) HttpOn(perms ...Perm) *StringCollection[K] {
-	setHTTPPerm(s.k.coll, permsFrom(perms))
+	setHTTPPerm(s.coll, permsFrom(perms))
 	RegisterHttp(s)
 	return s
 }
 
-// EnsureTTL is retained for source compatibility and does nothing: KVRocks
-// expires keys itself, so there is no TTL index to create. STRSET's
-// ?expiration= is applied per key with EXPIRE at write time.
-func (s *StringCollection[K]) EnsureTTL(ctx context.Context, ds string) error {
-	_, _ = ctx, ds
-	return nil
+// Ctx returns the same collection bound to ctx (deadline, cancellation).
+func (s *StringCollection[K]) Ctx(ctx context.Context) *StringCollection[K] {
+	c := *s
+	c.ctx = ctx
+	return &c
 }
 
-// StringAccessor is the runtime surface the HTTP dispatcher calls for STR*
-// commands. scope, when non-nil, is the owner-scope predicate.
-type StringAccessor interface {
-	HttpStrGet(ctx context.Context, ds, key string, scope M) (any, error)
-	HttpStrSet(ctx context.Context, ds, key string, value any, exp time.Duration, scope M) error
-	HttpStrSetAll(ctx context.Context, ds string, items map[string]any, scope M) error
-	HttpStrGetAll(ctx context.Context, ds, match string, scope M) (map[string]any, error)
-	HttpStrDel(ctx context.Context, ds string, scope M, keys ...string) error
+// As returns the entries of one owner of an owner-scoped collection — what that user
+// sees over HTTP. Without it you address the collection's unowned entries, which no
+// user can see.
+func (s *StringCollection[K]) As(owner any) *StringCollection[K] {
+	return &StringCollection[K]{s.as(owner)}
 }
 
-// HttpStrGet returns the bare value at key (Redis GET).
-func (s *StringCollection[K]) HttpStrGet(ctx context.Context, ds, key string, scope M) (any, error) {
-	b := s.k.backend(ds)
-	rk, err := b.entryKey(s.k.coll, key)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.checkOwner(ctx, s.k.coll, key, scope); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			// a foreign-owned key must look absent, not forbidden — same
-			// non-leakage the Hash family gets from its scoped filter
-			return nil, ErrNoDoc
-		}
-		return nil, err // a real failure must not read as "not found"
-	}
-	raw, err := b.rdb.Get(ctx, rk).Bytes()
-	if isRedisNil(err) {
-		return nil, ErrNoDoc
-	}
-	if err != nil {
-		return nil, err
-	}
+// EnsureTTL does nothing: KVRocks expires keys itself.
+//
+// Deprecated: kept for source compatibility.
+func (s *StringCollection[K]) EnsureTTL(context.Context, string) error { return nil }
+
+// Get returns the value at key, or ErrNoDoc.
+func (s *StringCollection[K]) Get(key K) (any, error) {
 	var v any
-	if err := decodeCBOR(raw, &v); err != nil {
-		return nil, err
-	}
-	return v, nil
+	err := s.GetInto(key, &v)
+	return v, err
 }
 
-// HttpStrSet sets the value at key (Redis SET). exp>0 sets a native TTL.
-func (s *StringCollection[K]) HttpStrSet(ctx context.Context, ds, key string, value any, exp time.Duration, scope M) error {
-	b := s.k.backend(ds)
-	rk, err := b.entryKey(s.k.coll, key)
+// GetInto decodes the value at key into out, a pointer. Missing is ErrNoDoc.
+func (s *StringCollection[K]) GetInto(key K, out any) error {
+	r, k, err := s.at(key)
 	if err != nil {
 		return err
 	}
-	if err := b.claimOwner(ctx, s.k.coll, key, scope); err != nil {
-		return err
+	raw, err := r.Get(s.ctx, k).Bytes()
+	if isRedisNil(err) {
+		return ErrNoDoc
 	}
-	raw, err := encodeCBOR(value)
 	if err != nil {
 		return err
 	}
-	return b.rdb.Set(ctx, rk, raw, exp).Err()
+	return decodeCBOR(raw, out)
 }
 
-// HttpStrSetAll sets many key→value pairs (Redis MSET semantics, one pipeline).
-func (s *StringCollection[K]) HttpStrSetAll(ctx context.Context, ds string, items map[string]any, scope M) error {
+// Set stores value at key, expiring after ttl if one is given.
+func (s *StringCollection[K]) Set(key K, value any, ttl ...time.Duration) error {
+	r, k, err := s.at(key)
+	if err != nil {
+		return err
+	}
+	raw, err := encodeValue(value)
+	if err != nil {
+		return err
+	}
+	return r.Set(s.ctx, k, raw, ttlArg(ttl)).Err()
+}
+
+// SetAll stores many values in one MSET, which is atomic. They do not expire.
+func (s *StringCollection[K]) SetAll(items map[K]any) error {
 	if len(items) == 0 {
 		return nil
 	}
-	b := s.k.backend(ds)
-	pipe := b.rdb.Pipeline()
-	for k, v := range items {
-		rk, err := b.entryKey(s.k.coll, k)
+	args := make([]any, 1, 1+2*len(items))
+	args[0] = "MSET"
+	b := backendFor(s.ds)
+	for key, v := range items {
+		_, k, err := s.at(key)
 		if err != nil {
 			return err
 		}
-		if err := b.claimOwner(ctx, s.k.coll, k, scope); err != nil {
-			return err
-		}
-		raw, err := encodeCBOR(v)
+		raw, err := encodeValue(v)
 		if err != nil {
 			return err
 		}
-		pipe.Set(ctx, rk, raw, 0)
+		args = append(args, k, raw)
 	}
-	_, err := pipe.Exec(ctx)
-	return err
+	return b.rdb.Do(s.ctx, args...).Err()
 }
 
-// HttpStrGetAll returns {key: value} for all (or glob-matched) keys.
-func (s *StringCollection[K]) HttpStrGetAll(ctx context.Context, ds, match string, scope M) (map[string]any, error) {
-	b := s.k.backend(ds)
-	keys, err := b.ownedKeys(ctx, s.k.coll, match, scope)
+// All returns every entry whose key matches the glob ("" = all). It walks the
+// collection's keys, so it is for small collections and for one owner's entries.
+func (s *StringCollection[K]) All(glob string) (map[K]any, error) {
+	b := backendFor(s.ds)
+	if err := b.open(s.ctx); err != nil {
+		return nil, err
+	}
+	if glob == "" {
+		glob = "*"
+	}
+	prefix := b.key.entries(s.kind, s.coll, s.scope)
+	keys, err := b.scanKeys(s.ctx, escapeGlob(prefix)+glob)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{}
-	if len(keys) == 0 {
-		return out, nil
-	}
-	full := make([]string, len(keys))
-	for i, k := range keys {
-		full[i] = b.memberKey(s.k.coll, k)
-	}
-	vals, err := b.rdb.MGet(ctx, full...).Result()
-	if err != nil {
-		return nil, err
-	}
-	for i, raw := range vals {
-		str, ok := raw.(string)
-		if !ok {
-			continue // expired between SCAN and MGET
-		}
-		var v any
-		if err := decodeCBOR([]byte(str), &v); err != nil {
+	out := make(map[K]any, len(keys))
+	for from := 0; from < len(keys); from += scanPage {
+		page := keys[from:min(from+scanPage, len(keys))]
+		vals, err := b.rdb.MGet(s.ctx, page...).Result()
+		if err != nil {
 			return nil, err
 		}
-		out[keys[i]] = v
+		for i, v := range vals {
+			raw, ok := v.(string)
+			if !ok {
+				continue // expired between SCAN and MGET
+			}
+			key, err := parseKey[K](strings.TrimPrefix(page[i], prefix))
+			if err != nil {
+				return nil, err
+			}
+			if out[key], err = decodeOne[any](raw, nil); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return out, nil
 }
 
-// HttpStrDel deletes one or more keys (Redis DEL).
-func (s *StringCollection[K]) HttpStrDel(ctx context.Context, ds string, scope M, keys ...string) error {
+// Del deletes keys and returns how many existed.
+func (s *StringCollection[K]) Del(keys ...K) (int64, error) {
 	if len(keys) == 0 {
-		return nil
+		return 0, nil
 	}
-	b := s.k.backend(ds)
-	del := make([]string, 0, len(keys))
-	owned := make([]string, 0, len(keys))
-	for _, k := range keys {
-		rk, kerr := b.entryKey(s.k.coll, k)
-		if kerr != nil {
-			return kerr
+	del := make([]string, len(keys))
+	for i, key := range keys {
+		_, k, err := s.at(key)
+		if err != nil {
+			return 0, err
 		}
-		if err := b.checkOwner(ctx, s.k.coll, k, scope); err != nil {
-			if !errors.Is(err, ErrForbidden) {
-				return err
-			}
-			continue // not the caller's key: silently skipped, as before
+		del[i] = k
+	}
+	return backendFor(s.ds).rdb.Del(s.ctx, del...).Result()
+}
+
+// HttpExec implements HttpCollection.
+func (s *StringCollection[K]) HttpExec(ctx context.Context, r *HttpReq) (any, error) {
+	h := StringCollection[string]{entries[string](s.request(ctx, r))}
+	switch r.Cmd {
+	case "STRGET":
+		return h.Get(r.Key())
+	case "STRSET":
+		v, err := r.member("v")
+		if err != nil {
+			return nil, err
 		}
-		del = append(del, rk)
-		owned = append(owned, k)
+		exp, err := r.Int("expiration", 0)
+		if err != nil {
+			return nil, err
+		}
+		if exp < 0 || exp > math.MaxInt64/int64(time.Second) {
+			return nil, invalid("?expiration= is out of range")
+		}
+		return okBody, h.Set(r.Key(), v, time.Duration(exp)*time.Second)
+	case "STRSETALL":
+		items, err := parseObject(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		return okBody, h.SetAll(items)
+	case "STRGETALL":
+		return h.All(r.Query.Get("match"))
+	case "STRDEL":
+		n, err := h.Del(r.Keys...)
+		return map[string]any{"ok": true, "deleted": n}, err
 	}
-	if len(del) == 0 {
-		return nil
-	}
-	if err := b.rdb.Del(ctx, del...).Err(); err != nil {
-		return err
-	}
-	b.releaseOwner(ctx, s.k.coll, owned...)
-	return nil
+	return nil, errWrongCommand(r.Cmd)
 }

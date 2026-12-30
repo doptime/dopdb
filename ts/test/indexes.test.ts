@@ -1,45 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { f, collection } from "../src/schema.js";
+import { f, collection, lists } from "../src/schema.js";
 import { ensureIndexes } from "../src/server.js";
 
-// ensureIndexes no longer creates anything on the server: KVRocks has no
-// secondary indexes. Only `unique` has runtime meaning — dopdb enforces it
-// itself — so the test asserts what is REGISTERED rather than what was created.
-//
-// A TTL declaration on a Hash field has no equivalent at all: a Hash collection
-// is ONE Redis key, so a per-document expiry cannot be expressed. That is
-// asserted here so the gap cannot be reintroduced silently.
-
-test("ensureIndexes registers unique fields and ignores the rest", async () => {
-  const registered: { coll: string; fields: string[] }[] = [];
-  const fakeBackend = {
-    registerUnique(coll: string, fields: string[]) {
-      registered.push({ coll, fields });
-    },
-  };
-
+// KVRocks has no secondary indexes. Two declarations have runtime meaning and dopdb
+// maintains them itself: `unique`, and the owner field of a scoped collection. The rest
+// are accepted and inert, so this asserts what is REGISTERED.
+test("ensureIndexes registers unique fields and the owner field, and ignores the rest", async () => {
+  const registered: Record<string, unknown> = {};
+  const fakeBackend = { registerIndexes: (coll: string, d: unknown) => { registered[coll] = d; } };
   const schema = {
     Session: collection({
       _id: f.string(),
       email: f.string().unique(),
-      createdAt: f.date().ttl(3600),
-      label: f.string(),
-    }).named("sessions"),
+      label: f.string().index("desc"),
+      owner: f.string().bind("@uid"),
+    }).named("sessions").ownerScope("owner"),
+    Plain: collection({ _id: f.string(), x: f.number() }).named("plain"),
+    Queue: lists().named("queue"),
   };
-
   await ensureIndexes(schema, fakeBackend as never);
-
-  assert.equal(registered.length, 1);
-  assert.equal(registered[0].coll, "sessions");
-  assert.deepEqual(registered[0].fields, ["email"], "only the unique field is enforceable");
-});
-
-test("a schema with no unique fields registers an empty set", async () => {
-  const registered: string[][] = [];
-  const fakeBackend = { registerUnique: (_c: string, fields: string[]) => void registered.push(fields) };
-  const schema = { Plain: collection({ _id: f.string(), x: f.number() }).named("plain") };
-  await ensureIndexes(schema, fakeBackend as never);
-  assert.deepEqual(registered, [[]]);
+  assert.deepEqual(registered, {
+    sessions: { owner: "owner", unique: ["email"] },
+    plain: { owner: undefined, unique: [] },
+  });
 });

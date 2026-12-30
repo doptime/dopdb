@@ -354,8 +354,7 @@ class Parser {
       const insensitive = this.next().text.toUpperCase() === "ILIKE";
       const pat = this.parseLiteral();
       if (typeof pat !== "string") throw new SqlError("dopdb: SQL: LIKE needs a string pattern");
-      const cond: Record<string, unknown> = { $regex: likeToRegex(pat) };
-      if (insensitive) cond.$options = "i";
+      const cond: Record<string, unknown> = { $regex: likeToRegex(pat), $options: insensitive ? "is" : "s" };
       return (negate ? { $nor: [{ [col]: cond }] } : { [col]: cond }) as Filter;
     }
 
@@ -405,17 +404,19 @@ class Parser {
   }
 }
 
-/** Convert a SQL LIKE pattern to an anchored regular expression. '%' matches any
- * run of characters, '_' exactly one; everything else is literal. */
+/** Convert a SQL LIKE pattern to a regular expression (used with the s flag). '%' is any
+ * run of characters, '_' exactly one, the rest is literal. A leading or trailing '%'
+ * becomes a missing anchor: the same matches, found without trying every split. */
 export function likeToRegex(pat: string): string {
-  let r = "^";
-  for (const ch of pat) {
+  const body = pat.replace(/^%+/, ""), tail = body.replace(/%+$/, "");
+  let r = body === pat ? "^" : "";
+  for (const ch of tail) {
     if (ch === "%") r += ".*";
     else if (ch === "_") r += ".";
     else if (".+*?()|[]{}^$\\".includes(ch)) r += "\\" + ch;
     else r += ch;
   }
-  return r + "$";
+  return (tail === body && body !== "") || pat === "" ? r + "$" : r;
 }
 
 /** Parse a single SELECT statement into the engine's own query shape. The

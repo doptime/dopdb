@@ -1,38 +1,37 @@
-// server.ts — the α server runtime. Binds KVRocks directly (no Store
-// abstraction; point 14) and uses Redis data structures as Redis data structures.
+// server.ts — the TypeScript server. Two surfaces, as in Go:
 //
-// Two surfaces, mirroring Go's Collection (trusted) + httpserve (scoped):
-//   - serverDb(schema, backend)  raw, trusted, typed db for handler/server code.
-//   - serve(cfg)                 HTTP server enforcing JWT @-binding, owner-scope,
-//                                permissions; dispatches data commands + /api/<name>.
+//   - serverDb(schema, backend)  trusted, typed access for handlers and server code.
+//   - serve(cfg)                 HTTP, enforcing the JWT, @-binding, owner scope and
+//                                permissions; also behind createNextHandler.
 //
-// One schema, imported here and on the client. Nothing is generated.
-//
-// The storage layout, the CBOR value format and the query dialect are shared
-// with the Go engine command-for-command — see kvrocks.ts, codec.ts and query.ts,
-// each the twin of the identically named Go file.
+// Storage is kvrocks.ts (documents) and entries.ts (String/List/Set/ZSet), the command
+// vocabulary is commands.ts, and the wire behaviour is compared with the Go engine
+// request by request in ../../httpserve/conformance*_test.go.
 
 import { createHmac, timingSafeEqual, createVerify, createPublicKey } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse, type Server } from "node:http";
 
-import { KvBackend, type KvConn } from "./kvrocks.js";
-import { decodeValue, encodeValue } from "./codec.js";
-import { applyProjection, matchFilter, sortDocs, sortKeysFromMap, type SortKey } from "./query.js";
-import { parseSql, checkTable, SqlError } from "./sql.js";
-
-import {
-  type Collection,
-  prepareWrite,
-  resolveToken,
-  specOf,
-  CMD_BIT,
-  type CollectionSpec,
-} from "./schema.js";
+import { KvBackend, type KvConn, type Query, type Scope } from "./kvrocks.js";
+import { toJSON } from "./codec.js";
+import { COMMAND, type Command } from "./commands.js";
+import { entryOps, ListOps, serverEntries, SetOps, StringOps, ZSetOps } from "./entries.js";
+import { nameProblem } from "./layout.js";
+import { regexFor, sortKeysFromMap } from "./query.js";
+import { parseSql, checkTable } from "./sql.js";
+import { numberProblem, prepareWrite, specOf, type Collection, type CollectionSpec, type Entries } from "./schema.js";
 import { sanitizeFilter, type Filter } from "./sanitize.js";
 import { loadConfig, portFromAddr } from "./config.js";
+import { identity, resolveKey } from "./tags.js";
+import { runEndpoint, type ApiMap, type ApiContext } from "./api.js";
+import {
+  DopdbError, ForbiddenError, MethodNotAllowedError, NotFoundError, PayloadTooLargeError, UnauthorizedError, ValidationError,
+} from "./errors.js";
+import type { DbApi, HashApi, WatchEvent } from "./client.js";
+import { Permissions } from "./permission.js";
 
-// Re-export the config loader from the node entry: `import { serveFromConfig,
-// loadConfig, type Config } from "@kequnyang/dopdb/server".
+export { Permissions } from "./permission.js";
+export { KvBackend, LayoutError, type KvConn } from "./kvrocks.js";
+export { defineApi } from "./api.js";
 export {
   loadConfig,
   defaultSource,
@@ -42,19 +41,6 @@ export {
   type HttpConfig,
   type KvrocksSource,
 } from "./config.js";
-import { runEndpoint, type ApiMap, type ApiContext } from "./api.js";
-import {
-  DopdbError,
-  ForbiddenError,
-  NotFoundError,
-  UnauthorizedError,
-  ConflictError,
-  ValidationError,
-} from "./errors.js";
-import type { Db, DbApi, FindOpt, WatchEvent, WatchHandler, Unsubscribe } from "./client.js";
-import { PayloadTooLargeError } from "./errors.js";
-import { Permissions } from "./permission.js";
-export { Permissions } from "./permission.js";
 
 type Doc = Record<string, unknown>;
 type Claims = Record<string, unknown>;
@@ -159,766 +145,374 @@ function verifyJWT(token: string, secret: string): Claims {
 }
 
 // ----------------------------------------------------------------------------
-// Low-level command execution against a KVRocks namespace (shared by serverDb
-// and the HTTP dispatcher). Values are already prepared; `scope` is the owner
-// predicate ({} = unscoped).
+// One request's arguments. Anything that does not parse is an error, never a default:
+// ?index=abc must not mean index 0.
 // ----------------------------------------------------------------------------
 
-const empty = (m: Filter) => Object.keys(m).length === 0;
+const DEFAULT_LIMIT = 100; // find and sql without a limit
+const MAX_LIMIT = 1000; // the most they, hscan and hrandfield return
+const MAX_BODY = 1 << 20; // request-body ceiling (413 above it)
 
-// Guardrails (mirrored on the Go side).
-const DEFAULT_LIMIT = 100; // find with no explicit limit is capped here
-const MAX_LIMIT = 1000; // an explicit limit is clamped to this
-const MAX_BODY = 1_000_000; // 1 MB request-body ceiling (413 above it)
+const bad = (m: string): ValidationError => new ValidationError([], m);
+const isObj = (v: unknown): v is Doc => v !== null && typeof v === "object" && !Array.isArray(v);
+const clamp = (n: number, lo: number, hi: number): number => Math.min(Math.max(n, lo), hi);
 
-// Combine the server-forced owner scope with the caller's (already sanitized)
-// filter so the caller can NEVER widen or override the scope. Identical to Go's
-// mergeScope: when both are non-empty we AND them, so a hostile filter like
-// {owner:"someone-else"} intersects with {owner:me} and matches nothing.
-function mergeScope(scope: Filter, filter: Filter): Filter {
-  if (empty(scope)) return filter;
-  if (empty(filter)) return scope;
-  return { $and: [scope, filter] } as Filter;
-}
-
-// Sort/projection come straight off the query string; admit only plain
-// field -> number/boolean maps. This blocks operator smuggling ($-keys) and
-// illegal field paths from reaching the query engine.
-function checkSortProj(o: unknown, what: string): void {
-  if (o == null) return;
-  if (typeof o !== "object" || Array.isArray(o)) throw new ValidationError([], `dopdb: invalid ${what}`);
-  for (const [k, v] of Object.entries(o as Record<string, unknown>)) {
-    if (k.startsWith("$") || k.includes("$")) throw new ValidationError([], `dopdb: illegal ${what} field "${k}"`);
-    if (typeof v !== "number" && typeof v !== "boolean") throw new ValidationError([], `dopdb: illegal ${what} value for "${k}"`);
+class Args {
+  constructor(
+    readonly cmd: string,
+    readonly keys: string[],
+    private readonly query: URLSearchParams,
+    readonly body: string,
+  ) {}
+  get key(): string { return this.keys[0]; }
+  str(name: string): string { return this.query.get(name) ?? ""; }
+  has(name: string): boolean { return this.query.has(name); }
+  int(name: string, def: number): number {
+    const s = this.str(name);
+    if (s === "") return def;
+    const n = /^[+-]?\d+$/.test(s) ? Number(s) : NaN;
+    if (!Number.isSafeInteger(n)) throw bad(`?${name}= must be an integer, got ${JSON.stringify(s)}`);
+    return n;
   }
-}
-
-interface ExecArgs {
-  key?: string;
-  keys?: string[];
-  value?: Doc;
-  entries?: Record<string, Doc>;
-  filter?: Filter;
-  field?: string;
-  n?: number;
-  cursor?: string;
-  count?: number;
-  match?: string;
-  members?: unknown[];
-  member?: unknown;
-  items?: unknown[];
-  item?: unknown;
-  pivot?: unknown;
-  index?: number;
-  start?: number;
-  stop?: number;
-  pairs?: Record<string, number>;
-  min?: number;
-  max?: number;
-  withscores?: boolean;
-  sql?: string;
-  opt?: FindOpt;
-}
-
-// ---- helpers over the stored shape ------------------------------------------
-//
-// The document id lives in the Redis hash FIELD, not inside the document, so it
-// is stripped on write and injected on read. Callers see the same `_id`-carrying
-// object the Mongo build returned.
-
-const withId = (id: string, doc: Doc): Doc => ({ ...doc, _id: id });
-const stripId = (doc: Doc): Doc => {
-  const out = { ...doc };
-  delete out._id;
-  return out;
-};
-
-/** The (field, value) pair of an owner scope, or null when unscoped. */
-function scopePair(scope: Filter): [string, unknown] | null {
-  const keys = Object.keys(scope);
-  if (keys.length === 0) return null;
-  return [keys[0], (scope as Doc)[keys[0]]];
-}
-
-function listIdx(n: number, i: number): number { return i < 0 ? n + i : i; }
-
-/** Render a score bound the way Redis range commands expect, including the
- * infinities the HTTP layer uses as "unbounded". */
-function scoreArg(f: number): string {
-  if (f === -Infinity) return "-inf";
-  if (f === Infinity) return "+inf";
-  return String(f);
-}
-
-type ZM = { m: string; score: number };
-
-/** Redis returns [member, score, member, score, ...] for WITHSCORES. */
-function zPairs(flat: string[]): ZM[] {
-  const out: ZM[] = [];
-  for (let i = 0; i + 1 < flat.length; i += 2) out.push({ m: flat[i], score: Number(flat[i + 1]) });
-  return out;
-}
-
-function zRender(ms: ZM[], withScores: boolean): unknown {
-  return withScores ? ms.map((x) => ({ m: x.m, score: x.score })) : ms.map((x) => x.m);
-}
-
-/** Shape a matched result set: sort, skip, limit, project. The in-process
- * stand-in for the cursor options the driver used to send. */
-/** The sort directives a FindOpt asks for. */
-function effectiveSortKeys(opt: FindOpt | undefined, explicit?: SortKey[]): SortKey[] {
-  if (explicit && explicit.length > 0) return explicit;
-  if (opt?.sort) return sortKeysFromMap(opt.sort as Record<string, unknown>);
-  return [];
-}
-
-/** How many rows a query must retain to answer it; 0 means "everything". */
-function retainCap(opt: FindOpt | undefined): number {
-  const lim = opt?.limit;
-  if (lim == null || lim <= 0) return 0;
-  const capped = Math.min(Math.max(lim, 0), MAX_LIMIT) || DEFAULT_LIMIT;
-  const skip = opt?.skip && opt.skip > 0 ? opt.skip : 0;
-  const n = capped + skip;
-  return n > 1 << 20 ? 0 : n;
-}
-
-function shape(rows: Doc[], opt: FindOpt | undefined, _sortKeys?: SortKey[]): Doc[] {
-  let out = rows;
-  if (opt?.skip != null && opt.skip > 0) out = out.slice(opt.skip);
-  const lim = opt?.limit;
-  const cap = lim != null ? Math.min(Math.max(lim, 0), MAX_LIMIT) || DEFAULT_LIMIT : DEFAULT_LIMIT;
-  if (out.length > cap) out = out.slice(0, cap);
-  if (opt?.projection) out = out.map((d) => applyProjection(d, opt.projection as Record<string, unknown>));
-  return out;
-}
-
-// ---- command execution -------------------------------------------------------
-
-async function exec(b: KvBackend, coll: string, cmd: string, a: ExecArgs, scope: Filter): Promise<unknown> {
-  const scoped = !empty(scope);
-  const key = a.key as string;
-
-  // Non-Hash collection types keep their row isolation in the collection's owner
-  // index, because a native list/set/zset has no document to hold an owner field.
-  //
-  // Both guards validate the key name FIRST. Ordering matters: claiming
-  // ownership before rejecting a reserved name would write a claim for a key the
-  // request is about to be refused, leaving the name owned by someone who never
-  // stored anything under it.
-  const guardRead = async (): Promise<boolean> => {
-    b.entryKey(coll, key);
-    return scoped ? await b.checkOwner(coll, key, scope) : true;
-  };
-  const guardWrite = async (): Promise<void> => {
-    b.entryKey(coll, key);
-    if (scoped && !(await b.claimOwner(coll, key, scope))) throw new ForbiddenError();
-  };
-
-  switch (cmd) {
-    // ---- Hash family ----
-    case "hget": {
-      const doc = await b.get(coll, key);
-      if (!doc) throw new NotFoundError();
-      const full = withId(key, doc);
-      if (scoped && !matchFilter(full, scope)) throw new NotFoundError();
-      return full;
-    }
-    case "hset": {
-      const doc = stripId(a.value as Doc);
-      if (!scoped) {
-        await b.put(coll, key, doc);
-        return { ok: true };
-      }
-      const [field, val] = scopePair(scope)!;
-      if (!(await b.putScoped(coll, key, doc, field, val))) throw new ForbiddenError();
-      return { ok: true };
-    }
-    case "hsetnx": {
-      // insert-if-absent. prepareWrite already stamps the owner onto the value
-      // (bind rule), so a scoped insert is owned. An existing id — no matter who
-      // owns it — returns inserted=false, so it never distinguishes "exists for
-      // me" from "exists for another tenant".
-      const inserted = await b.putIfAbsent(coll, key, stripId(a.value as Doc));
-      return { inserted };
-    }
-    case "hdel":
-    case "del": {
-      const keys = a.keys ?? [];
-      if (!scoped) {
-        await b.del(coll, keys);
-        return { ok: true };
-      }
-      // Sequential per-key ownership check, mirroring the Go engine exactly:
-      // the first key not owned by the caller (foreign OR absent — the two are
-      // deliberately indistinguishable) aborts with 403, after the keys before
-      // it were already deleted. hdel is a write; an unowned target is
-      // forbidden, not a silent no-op.
-      for (const k of keys) {
-        const d = await b.get(coll, k);
-        if (!d || !matchFilter(withId(k, d), scope)) throw new ForbiddenError();
-        await b.del(coll, [k]);
-      }
-      return { ok: true };
-    }
-    case "hexists": {
-      const doc = await b.get(coll, key);
-      if (!doc) return { exists: false };
-      return { exists: !scoped || matchFilter(withId(key, doc), scope) };
-    }
-    case "hgetall": {
-      const out: Record<string, Doc> = {};
-      for (const d of await b.findDocs(coll, scope)) out[String(d._id)] = d;
-      return out;
-    }
-    case "hkeys": {
-      return (await b.findDocs(coll, scope)).map((d) => String(d._id));
-    }
-    case "hvals": {
-      return await b.findDocs(coll, scope);
-    }
-    case "hlen": {
-      // unscoped is a single HLEN; scoped still has to look at each document
-      return { len: await b.countDocs(coll, scope) };
-    }
-    case "hrandfield": {
-      // Redis HRANDFIELD — the native command when unscoped; a filtered scan
-      // otherwise, since the population has to be restricted first.
-      return await b.sample(coll, a.count && a.count > 0 ? a.count : 1, scope);
-    }
-    case "hscan":
-    case "hscannovalues": {
-      // Redis HSCAN, natively. The cursor is the server's own opaque string
-      // (a field name on KVRocks), passed through verbatim; "0" = start/done.
-      const r = await b.scan(coll, a.match ?? "*", a.cursor ?? "0", a.count && a.count > 0 ? a.count : 10, scope);
-      if (cmd === "hscannovalues") return { cursor: r.cursor, keys: r.ids };
-      return { cursor: r.cursor, keys: r.ids, values: r.docs };
-    }
-    case "hincrby":
-    case "hincrbyfloat": {
-      // The ownership test runs INSIDE the increment's transaction, not here: a
-      // check followed by an unscoped increment is a check-then-act, and the
-      // window is reachable by an owner racing their own delete-and-recreate.
-      const pair = scoped ? scopePair(scope) : null;
-      await b.incr(coll, key, a.field as string, a.n ?? 0, pair?.[0], pair?.[1]);
-      return { ok: true };
-    }
-    case "hmset": {
-      const entries = a.entries ?? {};
-      if (Object.keys(entries).length === 0) return { ok: true };
-      if (!scoped) {
-        const prepared: Record<string, Doc> = {};
-        for (const [k, v] of Object.entries(entries)) prepared[k] = stripId(v);
-        await b.putMany(coll, prepared);
-        return { ok: true };
-      }
-      const [field, val] = scopePair(scope)!;
-      for (const [k, v] of Object.entries(entries)) {
-        if (!(await b.putScoped(coll, k, stripId(v), field, val))) throw new ForbiddenError();
-      }
-      return { ok: true };
-    }
-    case "hmget": {
-      const keys = a.keys ?? [];
-      if (keys.length === 0) return [];
-      const docs = await b.getMany(coll, keys);
-      return docs.map((d, i) => {
-        if (!d) return null;
-        const full = withId(keys[i], d);
-        return scoped && !matchFilter(full, scope) ? null : full;
-      });
-    }
-    case "count": {
-      const safe = sanitizeFilter(a.filter);
-      return { count: (await b.findDocs(coll, mergeScope(scope, safe))).length };
-    }
-    case "find": {
-      const safe = sanitizeFilter(a.filter);
-      return shape(await b.findDocs(coll, mergeScope(scope, safe)), a.opt);
-    }
-    case "sql": {
-      // SQL is a front end: it compiles to the same (filter, sort, page) shape
-      // `find` uses and runs on the same evaluator. Three things happen here
-      // that the trusted path does not do — the FROM clause is checked against
-      // this collection (so SQL cannot reach a collection the caller was never
-      // granted), the owner scope is AND-ed in, and LIMIT is defaulted/clamped.
-      const q = parseSql(a.sql ?? "");
-      checkTable(q, coll);
-      const merged = mergeScope(scope, sanitizeFilter(q.filter));
-      if (q.count) return { count: await b.countDocs(coll, merged) };
-      const opt = {
-        sort: undefined,
-        skip: q.offset,
-        limit: q.limit,
-        projection: q.projection,
-      } as FindOpt;
-      const rows = await b.findDocs(coll, merged, q.sortKeys, retainCap(opt));
-      return shape(rows, opt, q.sortKeys);
-    }
-    case "findone": {
-      const safe = sanitizeFilter(a.filter);
-      const rows = shape(await b.findDocs(coll, mergeScope(scope, safe)), { ...a.opt, limit: 1 });
-      if (rows.length === 0) throw new NotFoundError();
-      return rows[0];
-    }
-
-    // ---- String family: a native Redis string per key, with a native TTL ----
-    case "strget": {
-      if (!(await guardRead())) throw new NotFoundError();
-      const raw = await b.redis.getBuffer(b.entryKey(coll, key));
-      if (!raw) throw new NotFoundError();
-      return decodeValue(raw);
-    }
-    case "strset": {
-      await guardWrite();
-      const rk = b.entryKey(coll, key);
-      const buf = encodeValue(a.value);
-      if (a.n && a.n > 0) await b.redis.set(rk, buf, "EX", a.n);
-      else await b.redis.set(rk, buf);
-      return { ok: true };
-    }
-    case "strdel": {
-      const keys = a.keys ?? [];
-      const owned: string[] = [];
-      for (const k of keys) {
-        // reject reserved names BEFORE anything is deleted: `strdel f=__owner`
-        // would otherwise remove the collection's isolation index outright
-        b.entryKey(coll, k);
-        if (scoped && !(await b.checkOwner(coll, k, scope))) continue;
-        owned.push(k);
-      }
-      if (owned.length > 0) {
-        await b.redis.del(...owned.map((k) => b.entryKey(coll, k)));
-        await b.releaseOwner(coll, owned);
-      }
-      return { ok: true };
-    }
-    case "strgetall": {
-      const keys = await b.ownedKeys(coll, a.match ?? "*", scope);
-      const out: Record<string, unknown> = {};
-      if (keys.length === 0) return out;
-      const raws = await b.redis.mgetBuffer(...keys.map((k) => b.memberKey(coll, k)));
-      raws.forEach((raw, i) => { if (raw) out[keys[i]] = decodeValue(raw); });
-      return out;
-    }
-    case "strsetall": {
-      const entries = Object.entries(a.entries ?? {});
-      if (entries.length === 0) return { ok: true };
-      const pipe = b.redis.pipeline();
-      // Validate every key first: on KVRocks a SET over an existing hash key
-      // converts the type instead of raising WRONGTYPE, so one entry named
-      // "__owner" in a batch would destroy the collection's isolation index.
-      for (const [k] of entries) b.entryKey(coll, k);
-      for (const [k, v] of entries) {
-        if (scoped && !(await b.claimOwner(coll, k, scope))) throw new ForbiddenError();
-        pipe.set(b.entryKey(coll, k), encodeValue(v));
-      }
-      await pipe.exec();
-      return { ok: true };
-    }
-
-    // ---- Set family: a native Redis set per key ----
-    case "sadd": {
-      await guardWrite();
-      const ms = a.members ?? [];
-      if (ms.length > 0) await b.redis.sadd(b.entryKey(coll, key), ...ms.map(encodeValue));
-      return { ok: true };
-    }
-    case "srem": {
-      await guardWrite();
-      const ms = a.members ?? [];
-      if (ms.length > 0) await b.redis.srem(b.entryKey(coll, key), ...ms.map(encodeValue));
-      await b.releaseIfEmpty(coll, key, scope);
-      return { ok: true };
-    }
-    case "smembers": {
-      if (!(await guardRead())) return [];
-      const raws = await b.redis.smembersBuffer(b.entryKey(coll, key));
-      // Redis set iteration order is unspecified; sort so the answer is stable.
-      raws.sort(Buffer.compare);
-      return raws.map((r) => decodeValue(r));
-    }
-    case "sismember": {
-      if (!(await guardRead())) return { member: false };
-      const n = await b.redis.sismember(b.entryKey(coll, key), encodeValue(a.member));
-      return { member: n === 1 };
-    }
-    case "scard": {
-      if (!(await guardRead())) return { card: 0 };
-      return { card: await b.redis.scard(b.entryKey(coll, key)) };
-    }
-
-    // ---- List family: a native Redis list per key ----
-    case "lpush":
-    case "rpush": {
-      await guardWrite();
-      const its = a.items ?? [];
-      if (its.length === 0) return { ok: true };
-      const rk = b.entryKey(coll, key);
-      if (cmd === "lpush") {
-        // reverse so the batch lands head-first in the order the caller gave —
-        // the behaviour the Mongo build had ($each with $position:0). Raw Redis
-        // LPUSH would reverse it.
-        await b.redis.lpush(rk, ...[...its].reverse().map(encodeValue));
-      } else {
-        await b.redis.rpush(rk, ...its.map(encodeValue));
-      }
-      return { ok: true };
-    }
-    case "lpop":
-    case "rpop": {
-      await guardWrite();
-      const rk = b.entryKey(coll, key);
-      const raw = cmd === "lpop" ? await b.redis.lpopBuffer(rk) : await b.redis.rpopBuffer(rk);
-      if (!raw) throw new NotFoundError();
-      // Redis drops the key when the last element goes; the claim must go too.
-      await b.releaseIfEmpty(coll, key, scope);
-      return decodeValue(raw);
-    }
-    case "lrange": {
-      if (!(await guardRead())) return [];
-      const raws = await b.redis.lrangeBuffer(b.entryKey(coll, key), a.start ?? 0, a.stop ?? -1);
-      return raws.map((r) => decodeValue(r));
-    }
-    case "llen": {
-      if (!(await guardRead())) return { len: 0 };
-      return { len: await b.redis.llen(b.entryKey(coll, key)) };
-    }
-    case "lindex": {
-      if (!(await guardRead())) return null;
-      const raw = await b.redis.lindexBuffer(b.entryKey(coll, key), a.index ?? 0);
-      return raw ? decodeValue(raw) : null;
-    }
-    case "lset": {
-      await guardWrite();
-      try {
-        await b.redis.lset(b.entryKey(coll, key), a.index ?? 0, encodeValue(a.item));
-      } catch (e) {
-        // "index out of range" / "no such key" — the previous engine's NotFound
-        const msg = String((e as Error)?.message ?? "").toLowerCase();
-        if (msg.includes("out of range") || msg.includes("no such key")) throw new NotFoundError();
-        throw e;
-      }
-      return { ok: true };
-    }
-    case "lrem": {
-      await guardWrite();
-      await b.redis.lrem(b.entryKey(coll, key), a.count ?? 0, encodeValue(a.item));
-      await b.releaseIfEmpty(coll, key, scope);
-      return { ok: true };
-    }
-    case "ltrim": {
-      await guardWrite();
-      await b.redis.ltrim(b.entryKey(coll, key), a.start ?? 0, a.stop ?? -1);
-      await b.releaseIfEmpty(coll, key, scope);
-      return { ok: true };
-    }
-    case "linsertbefore":
-    case "linsertafter": {
-      await guardWrite();
-      // LINSERT answers -1 when the pivot is absent; that is not an error here,
-      // matching the previous "pivot not found -> no change" behaviour.
-      const rk = b.entryKey(coll, key);
-      const pivot = encodeValue(a.pivot);
-      const item = encodeValue(a.item);
-      if (cmd === "linsertbefore") await b.redis.linsert(rk, "BEFORE", pivot, item);
-      else await b.redis.linsert(rk, "AFTER", pivot, item);
-      return { ok: true };
-    }
-
-    // ---- ZSet family: a native Redis sorted set per key ----
-    case "zadd": {
-      await guardWrite();
-      const pairs = Object.entries(a.pairs ?? {});
-      if (pairs.length === 0) return 0;
-      // ZADD score member [score member ...]; ioredis types the variadic form
-      // loosely, so the argument list is built as strings.
-      const flat: string[] = [];
-      for (const [m, s] of pairs) flat.push(String(s), m);
-      return await b.redis.zadd(b.entryKey(coll, key), ...flat);
-    }
-    case "zrem": {
-      await guardWrite();
-      const ms = (a.members as string[] | undefined) ?? [];
-      if (ms.length === 0) return 0;
-      const removed = await b.redis.zrem(b.entryKey(coll, key), ...ms);
-      await b.releaseIfEmpty(coll, key, scope);
-      return removed;
-    }
-    case "zscore": {
-      if (!(await guardRead())) throw new NotFoundError();
-      const s = await b.redis.zscore(b.entryKey(coll, key), a.member as string);
-      if (s === null) throw new NotFoundError();
-      return Number(s);
-    }
-    case "zcard": {
-      if (!(await guardRead())) return { card: 0 };
-      return { card: await b.redis.zcard(b.entryKey(coll, key)) };
-    }
-    case "zcount": {
-      if (!(await guardRead())) return { count: 0 };
-      const n = await b.redis.zcount(b.entryKey(coll, key), scoreArg(a.min ?? -Infinity), scoreArg(a.max ?? Infinity));
-      return { count: n };
-    }
-    case "zincrby": {
-      await guardWrite();
-      return Number(await b.redis.zincrby(b.entryKey(coll, key), a.n ?? 0, a.member as string));
-    }
-    case "zrange":
-    case "zrevrange": {
-      if (!(await guardRead())) return zRender([], !!a.withscores);
-      const rk = b.entryKey(coll, key);
-      const st = String(a.start ?? 0), en = String(a.stop ?? -1);
-      const flat = cmd === "zrevrange"
-        ? await b.redis.zrevrange(rk, st, en, "WITHSCORES")
-        : await b.redis.zrange(rk, st, en, "WITHSCORES");
-      return zRender(zPairs(flat), !!a.withscores);
-    }
-    case "zrangebyscore":
-    case "zrevrangebyscore": {
-      if (!(await guardRead())) return zRender([], !!a.withscores);
-      const rk = b.entryKey(coll, key);
-      const min = scoreArg(a.min ?? -Infinity), max = scoreArg(a.max ?? Infinity);
-      const flat = cmd === "zrevrangebyscore"
-        ? await b.redis.zrevrangebyscore(rk, max, min, "WITHSCORES")
-        : await b.redis.zrangebyscore(rk, min, max, "WITHSCORES");
-      return zRender(zPairs(flat), !!a.withscores);
-    }
-    case "zrank":
-    case "zrevrank": {
-      if (!(await guardRead())) return { rank: -1 };
-      const rk = b.entryKey(coll, key);
-      const n = cmd === "zrevrank"
-        ? await b.redis.zrevrank(rk, a.member as string)
-        : await b.redis.zrank(rk, a.member as string);
-      return { rank: n === null ? -1 : n };
-    }
-    case "zpopmin":
-    case "zpopmax": {
-      await guardWrite();
-      const rk = b.entryKey(coll, key);
-      let count = a.count ?? 1;
-      if (count <= 0) count = 1;
-      const flat = cmd === "zpopmax" ? await b.redis.zpopmax(rk, count) : await b.redis.zpopmin(rk, count);
-      await b.releaseIfEmpty(coll, key, scope);
-      return zRender(zPairs(flat), true);
-    }
-    case "zremrangebyrank": {
-      await guardWrite();
-      const n = await b.redis.zremrangebyrank(b.entryKey(coll, key), a.start ?? 0, a.stop ?? -1);
-      await b.releaseIfEmpty(coll, key, scope);
-      return n;
-    }
-    case "zremrangebyscore": {
-      await guardWrite();
-      const n = await b.redis.zremrangebyscore(
-        b.entryKey(coll, key),
-        scoreArg(a.min ?? -Infinity),
-        scoreArg(a.max ?? Infinity),
-      );
-      await b.releaseIfEmpty(coll, key, scope);
-      return n;
-    }
-    default:
-      throw new NotFoundError(`unknown command: ${cmd}`);
+  float(name: string, def: number): number {
+    const s = this.str(name);
+    if (s === "") return def;
+    const m = /^([+-]?)inf(inity)?$/i.exec(s);
+    if (m) return m[1] === "-" ? -Infinity : Infinity;
+    const n = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s) ? Number(s) : NaN;
+    if (Number.isNaN(n)) throw bad(`?${name}= must be a number, got ${JSON.stringify(s)}`);
+    return n;
   }
-}
-
-// ----------------------------------------------------------------------------
-// serverDb — raw, trusted, typed db for handler/server code (no scope, no JWT).
-// ----------------------------------------------------------------------------
-
-function makeServerApi<C extends Collection<any>>(coll: C, b: KvBackend, storage: string): DbApi<C> {
-  const w = (v: Record<string, unknown>) => prepareWrite(coll, v, { trusted: true });
-  const run = (cmd: string, a: ExecArgs) => exec(b, storage, cmd, a, {});
-  const hget = async (key: string) => {
+  span(): [number, number] { return [this.int("start", 0), this.int("stop", -1)]; }
+  scores(): [number, number] { return [this.float("min", -Infinity), this.float("max", Infinity)]; }
+  /** The body as an object. null, a list or nothing is an error, never {}: "nothing" must
+   * not overwrite a stored document. */
+  object(src = this.body): Doc {
+    let v: unknown;
+    try { v = JSON.parse(src); } catch { throw bad("invalid JSON body"); }
+    if (!isObj(v)) throw bad("the body must be a JSON object");
+    return v;
+  }
+  /** One required, non-null member of the body. */
+  member(name: string): unknown {
+    const o = this.object();
+    const v = Object.hasOwn(o, name) ? o[name] : null;
+    if (v === null) throw bad(`${this.cmd} body needs {"${name}":<value>}`);
+    return v;
+  }
+  list(name: string): unknown[] {
+    const v = this.member(name);
+    if (!Array.isArray(v)) throw bad(`${this.cmd} body needs {"${name}":[...]}`);
+    return v;
+  }
+  filter(): Filter {
+    const src = this.str("q") || this.body;
+    return src.trim() === "" ? {} : safeFilter(this.object(src));
+  }
+  /** ?s= or ?p=: an object of field -> number or boolean. */
+  shape(name: string): Doc | undefined {
+    const src = this.str(name);
+    if (src === "") return undefined;
+    let o: Doc;
+    try { o = this.object(src); } catch { throw bad(`invalid ?${name}=: expected a JSON object`); }
+    for (const [k, v] of Object.entries(o)) {
+      if (k === "" || k.includes("$")) throw bad(`invalid ?${name}= field "${k}"`);
+      if (typeof v !== "number" && typeof v !== "boolean") throw bad(`invalid ?${name}= value for "${k}" (expected a number or a boolean)`);
+    }
+    return o;
+  }
+  statement(): string {
+    if (this.str("q")) return this.str("q");
     try {
-      return (await run("hget", { key })) as any;
-    } catch (e) {
-      if (e instanceof NotFoundError) return null;
-      throw e;
+      const w: unknown = JSON.parse(this.body);
+      if (isObj(w) && typeof w.sql === "string" && w.sql) return w.sql;
+    } catch { /* the bare statement */ }
+    return this.body;
+  }
+}
+
+/** Sanitize a filter, including its patterns. */
+const safeFilter = (f: Filter | undefined): Filter => sanitizeFilter(f, (p) =>
+  regexFor(p, "") ? null : `$regex ${JSON.stringify(p)} is not a valid pattern (RE2 syntax: no lookaround, no backreferences)`);
+
+/** Parse a SELECT against one collection into the query `find` runs. */
+function parseSelect(sql: string, name: string): { count: boolean; filter: Filter; q: Query } {
+  const p = parseSql(sql);
+  checkTable(p, name); // a statement must not reach a collection the caller was not granted
+  return { count: p.count, filter: safeFilter(p.filter), q: { sort: p.sortKeys, skip: p.offset, limit: p.limit, projection: p.projection } };
+}
+
+const paged = (q: Query): Query => ({ ...q, limit: q.limit && q.limit > 0 ? Math.min(q.limit, MAX_LIMIT) : DEFAULT_LIMIT });
+const stripId = (d: Doc): Doc => { const { _id, ...rest } = d; void _id; return rest; };
+
+// ----------------------------------------------------------------------------
+// Command execution, one function per kind. By now the caller is authenticated, permitted
+// and scoped, the kind matches and the keys are there (resolve, below).
+// ----------------------------------------------------------------------------
+
+interface Target { coll: Collection<any>; name: string; b: KvBackend; scope: Scope; ctx: Doc }
+
+async function execHash(t: Target, a: Args): Promise<unknown> {
+  const { b, name, scope } = t;
+  // @-keys come only from the verified context, and the id only from the key.
+  const prepare = (key: string, v: unknown): Doc => {
+    if (!isObj(v)) throw bad(`the value of "${key}" must be an object`);
+    const clean = Object.fromEntries(Object.entries(v).filter(([k]) => !k.startsWith("@") && k !== "_id"));
+    return stripId(prepareWrite(t.coll, clean, { ctx: { ...t.ctx, field: key } }));
+  };
+  switch (a.cmd) {
+    case "HGET": {
+      const d = await b.get(name, a.key, scope);
+      if (!d) throw new NotFoundError("dopdb: document not found");
+      return d;
     }
-  };
-  const hset = async (key: string, value: any) => {
-    await run("hset", { key, value: w(value) });
-  };
-  return {
-    hget,
-    hset,
-    get: hget,
-    set: hset,
-    hsetnx: async (key, value) => ((await run("hsetnx", { key, value: w(value as Doc) })) as any).inserted,
-    hdel: async (...keys) => void (await run("hdel", { keys })),
-    del: async (...keys) => void (await run("del", { keys })),
-    save: async (value) => {
-      const v = w(value as Record<string, unknown>);
-      await run("hset", { key: String((v as Doc)._id), value: v });
-    },
-    hexists: async (key) => ((await run("hexists", { key })) as any).exists,
-    hgetall: async () => (await run("hgetall", {})) as any,
-    hkeys: async () => (await run("hkeys", {})) as any,
-    hvals: async () => (await run("hvals", {})) as any,
-    hlen: async () => ((await run("hlen", {})) as any).len,
-    hincrby: async (key, field, n) => void (await run("hincrby", { key, field, n })),
-    hincrbyfloat: async (key, field, n) => void (await run("hincrbyfloat", { key, field, n })),
-    hmset: async (entries) => {
-      const prepared: Record<string, Doc> = {};
-      for (const [k, v] of Object.entries(entries)) prepared[k] = w(v as Record<string, unknown>) as Doc;
-      await run("hmset", { entries: prepared });
-    },
-    hmget: async (keys) => (await run("hmget", { keys })) as any,
-    hrandfield: async (count) => (await run("hrandfield", count ? { count } : {})) as string[],
-    hscan: async (cursor = "0", match, count) => (await run("hscan", { cursor, match, count })) as any,
-    hscannovalues: async (cursor = "0", match, count) => (await run("hscannovalues", { cursor, match, count })) as any,
-    count: async (filter = {}) => ((await run("count", { filter })) as any).count ?? 0,
-    find: async (filter = {}, opt = {}) => (await run("find", { filter, opt })) as any,
-    sql: async (statement: string) => (await run("sql", { sql: statement })) as any,
-    sqlCount: async (statement: string) => ((await run("sql", { sql: statement })) as any).count ?? 0,
-    findone: async (filter = {}) => {
-      try {
-        return (await run("findone", { filter })) as any;
-      } catch (e) {
-        if (e instanceof NotFoundError) return null;
-        throw e;
+    case "HSET":
+      await b.put(name, { [a.key]: prepare(a.key, a.object()) }, scope);
+      return { ok: true, key: a.key }; // with ?f=@uuid only the server knows the key
+    case "HSETNX":
+      return { inserted: await b.putIfAbsent(name, a.key, prepare(a.key, a.object())), key: a.key };
+    case "HMSET": {
+      const docs: Record<string, Doc> = {};
+      const items = Object.entries(a.object());
+      if (items.length === 0) throw bad("HMSET requires a body {id:{...}}");
+      for (const [k, v] of items) {
+        if (k === "") throw bad("HMSET: empty key");
+        docs[k] = prepare(k, v);
       }
-    },
-    watch: async (onEvent: WatchHandler<any>): Promise<Unsubscribe> => {
-      const sub = await subscribeChanges(b, storage, {}, (ev) => onEvent(ev as WatchEvent<any>));
-      return () => { void sub(); };
-    },
-  };
-}
-
-/** Build a raw, trusted, typed db bound directly to a KVRocks namespace. Use
- * inside API handlers and server code. No owner-scope and no JWT — full access. */
-export function serverDb<M extends Record<string, Collection<any>>>(schema: M, backend: KvBackend): Db<M> {
-  const out = {} as Db<M>;
-  for (const name of Object.keys(schema) as (keyof M & string)[]) {
-    const storage = schema[name].opts.name ?? name;
-    (out as any)[name] = makeServerApi(schema[name], backend, storage);
-  }
-  return out;
-}
-
-/** Register the index declarations the schema carries.
- *
- * KVRocks has no secondary indexes, so this is no longer "create indexes on the
- * server". Only `unique` has runtime meaning and dopdb enforces it itself (see
- * kvrocks.ts enforceUnique); asc/desc/text declarations are recorded for
- * declaration fidelity and are inert, and a TTL declaration on a Hash field has
- * no equivalent at all — a Hash collection is ONE Redis key, so a per-document
- * expiry cannot be expressed. Per-key TTL survives where it is native: the
- * String family's `?expiration=`.
- *
- * Kept as an exported function, and still called at startup, so the schema stays
- * the single place indexes are declared. */
-export async function ensureIndexes(schema: Record<string, Collection<any>>, backend: KvBackend): Promise<void> {
-  for (const name of Object.keys(schema)) {
-    const spec = specOf(name, schema[name]);
-    const unique = spec.indexes.filter((i) => i.unique && i.expireAfterSeconds == null).map((i) => i.field);
-    backend.registerUnique(spec.name, unique);
-  }
-}
-
-// ---- change events ----------------------------------------------------------
-//
-// Mongo change streams are gone. watch consumes dopdb's own publication channel
-// (kvrocks.ts publish), on a dedicated subscriber connection. The observable
-// contract is unchanged: writes are delivered, and a scoped watcher never sees
-// deletes (they carry no document to scope on).
-//
-// What does NOT survive is resume: Redis pub/sub is fire-and-forget, so a
-// reconnect starts fresh and events during the gap are missed. The server
-// therefore emits no SSE `id:` lines, and the client sends no Last-Event-ID.
-
-async function subscribeChanges(
-  b: KvBackend,
-  coll: string,
-  scope: Filter,
-  onEvent: (ev: WatchEvent<Doc>) => void,
-): Promise<() => Promise<void>> {
-  const sub = b.redis.duplicate();
-  await sub.subscribe(b.eventChannel(coll));
-  const scoped = Object.keys(scope).length > 0;
-  sub.on("message", (_ch: string, payload: string) => {
-    let ev: { op?: string; id?: string; doc?: Doc | null };
-    try { ev = JSON.parse(payload); } catch { return; }
-    const op = ev.op;
-    if (op !== "insert" && op !== "update" && op !== "replace" && op !== "delete") return;
-    const doc = ev.doc ?? null;
-    if (scoped) {
-      if (!doc) return; // deletes carry no document to scope on
-      if (!matchFilter({ ...doc, _id: ev.id }, scope)) return;
+      await b.put(name, docs, scope);
+      return { ok: true };
     }
-    // `key` is canonical; `id` is emitted too so anything reading the older
-    // field keeps working. The Go engine sends both for the same reason.
-    const id = String(ev.id ?? "");
-    onEvent({ type: op, key: id, id, doc: doc ? { ...doc, _id: ev.id } : null } as WatchEvent<Doc>);
-  });
-  return async () => {
-    try { await sub.unsubscribe(); } catch { /* already gone */ }
-    sub.disconnect();
-  };
+    case "HMGET":
+      return Promise.all((await b.getMany(name, a.keys)).map((raw, i) => b.view(a.keys[i], raw, scope)));
+    case "HDEL": case "DEL": return { ok: true, deleted: await b.del(name, a.keys, scope) };
+    case "HEXISTS": return { exists: (await b.get(name, a.key, scope)) !== null };
+    case "HGETALL": return b.all(name, scope);
+    case "HVALS": return b.find(name, {}, {}, scope);
+    case "HKEYS": return b.ids(name, scope);
+    case "HLEN": return { len: await b.count(name, scope) };
+    case "HRANDFIELD": return b.sample(name, clamp(a.int("count", 1), 1, MAX_LIMIT), scope);
+    case "HSCAN": case "HSCANNOVALUES": {
+      const r = await b.scan(name, a.str("match"), a.str("cursor") || "0", clamp(a.int("count", 10), 1, MAX_LIMIT), scope);
+      return a.cmd === "HSCAN" ? { cursor: r.cursor, keys: r.ids, values: r.docs } : { cursor: r.cursor, keys: r.ids };
+    }
+    case "HINCRBY": case "HINCRBYFLOAT": {
+      if (!a.str("field") || !a.has("n")) throw bad(`${a.cmd} requires ?field= and ?n=`);
+      const n = a.cmd === "HINCRBY" ? a.int("n", 0) : a.float("n", 0);
+      if (!Number.isFinite(n)) throw bad("?n= must be a finite number");
+      return { ok: true, value: await b.incr(name, a.key, a.str("field"), n, scope, (v) => numberProblem(t.coll.shape, a.str("field"), v)) };
+    }
+    case "FIND": {
+      const sort = a.shape("s");
+      return b.find(name, a.filter(), paged({
+        sort: sort && sortKeysFromMap(sort), skip: a.int("skip", 0), limit: a.int("limit", 0), projection: a.shape("p"),
+      }), scope);
+    }
+    case "FINDONE": {
+      const [d] = await b.find(name, a.filter(), { limit: 1 }, scope);
+      if (!d) throw new NotFoundError("dopdb: document not found");
+      return d;
+    }
+    case "COUNT": return { count: await b.countFilter(name, a.filter(), scope) };
+    case "SQL": {
+      const s = parseSelect(a.statement(), name);
+      return s.count ? { count: await b.countFilter(name, s.filter, scope) } : b.find(name, s.filter, paged(s.q), scope);
+    }
+  }
+  throw bad(`${a.cmd} is not served by this collection`);
+}
+
+async function execEntries(t: Target, a: Args): Promise<unknown> {
+  const ops = entryOps(t.b, t.coll, t.name, t.scope?.owner);
+  const k = a.key;
+  const found = <T>(v: T | null): T => { if (v === null) throw new NotFoundError("dopdb: document not found"); return v; };
+  if (ops instanceof StringOps) switch (a.cmd) {
+    case "STRGET": return found(await ops.get(k));
+    case "STRSET": {
+      const ttl = a.int("expiration", 0);
+      if (ttl < 0 || ttl > 9223372036) throw bad("?expiration= is out of range");
+      await ops.set(k, a.member("v"), { ttl });
+      return { ok: true };
+    }
+    case "STRSETALL": await ops.setAll(a.object()); return { ok: true };
+    case "STRGETALL": return ops.all(a.str("match"));
+    case "STRDEL": return { ok: true, deleted: await ops.del(...a.keys) };
+  }
+  if (ops instanceof ListOps) switch (a.cmd) {
+    case "LPUSH": return { ok: true, len: await ops.lpush(k, ...a.list("items")) };
+    case "RPUSH": return { ok: true, len: await ops.rpush(k, ...a.list("items")) };
+    case "LPOP": return found(await ops.lpop(k));
+    case "RPOP": return found(await ops.rpop(k));
+    case "LRANGE": return ops.lrange(k, ...a.span());
+    case "LTRIM": await ops.ltrim(k, ...a.span()); return { ok: true };
+    case "LLEN": return { len: await ops.llen(k) };
+    case "LINDEX": return ops.lindex(k, a.int("index", 0));
+    case "LSET": await ops.lset(k, a.int("index", 0), a.member("item")); return { ok: true };
+    case "LREM": return { ok: true, removed: await ops.lrem(k, a.int("count", 0), a.member("item")) };
+    case "LINSERTBEFORE": return { ok: true, inserted: await ops.linsertBefore(k, a.member("pivot"), a.member("item")) };
+    case "LINSERTAFTER": return { ok: true, inserted: await ops.linsertAfter(k, a.member("pivot"), a.member("item")) };
+  }
+  if (ops instanceof SetOps) switch (a.cmd) {
+    case "SADD": return { ok: true, added: await ops.sadd(k, ...a.list("members")) };
+    case "SREM": return { ok: true, removed: await ops.srem(k, ...a.list("members")) };
+    case "SMEMBERS": return ops.smembers(k);
+    // ?member= can only spell a string; {"member": 7} in a POST body can ask about any value
+    case "SISMEMBER": return { member: await ops.sismember(k, a.body.trim() ? a.member("member") : a.str("member")) };
+    case "SCARD": return { card: await ops.scard(k) };
+  }
+  if (ops instanceof ZSetOps) {
+    const m = a.str("member");
+    if (/^(ZSCORE|ZINCRBY|ZRANK|ZREVRANK)$/.test(a.cmd) && !a.has("member")) throw bad(`${a.cmd} requires ?member=`);
+    const ws = a.str("withscores"), scored = ws === "1" || ws === "true";
+    const ranged = (r: { m: string; score: number }[]): unknown => (scored ? r : r.map((x) => x.m));
+    switch (a.cmd) {
+      case "ZADD": {
+        const o = a.object();
+        for (const [x, s] of Object.entries(o)) {
+          if (typeof s !== "number") throw bad(`ZADD body needs {"member":score,...}; the score of "${x}" is not a number`);
+        }
+        return ops.zadd(k, o as Record<string, number>);
+      }
+      case "ZREM": {
+        const ms = a.list("members");
+        if (!ms.every((x) => typeof x === "string")) throw bad("ZREM members must be strings");
+        return ops.zrem(k, ...(ms as string[]));
+      }
+      case "ZSCORE": return found(await ops.zscore(k, m));
+      case "ZCARD": return { card: await ops.zcard(k) };
+      case "ZINCRBY": {
+        const n = a.float("n", NaN);
+        if (!Number.isFinite(n)) throw bad("ZINCRBY requires ?n=<number>");
+        return ops.zincrby(k, m, n);
+      }
+      case "ZRANK": return { rank: (await ops.zrank(k, m)) ?? -1 };
+      case "ZREVRANK": return { rank: (await ops.zrevrank(k, m)) ?? -1 };
+      case "ZPOPMIN": return ops.zpopmin(k, a.int("count", 1));
+      case "ZPOPMAX": return ops.zpopmax(k, a.int("count", 1));
+      case "ZRANGE": return ranged(await ops.zrange(k, ...a.span()));
+      case "ZREVRANGE": return ranged(await ops.zrevrange(k, ...a.span()));
+      case "ZREMRANGEBYRANK": return ops.zremrangebyrank(k, ...a.span());
+      case "ZCOUNT": return { count: await ops.zcount(k, ...a.scores()) };
+      case "ZRANGEBYSCORE": return ranged(await ops.zrangebyscore(k, ...a.scores()));
+      case "ZREVRANGEBYSCORE": return ranged(await ops.zrevrangebyscore(k, ...a.scores()));
+      case "ZREMRANGEBYSCORE": return ops.zremrangebyscore(k, ...a.scores());
+    }
+  }
+  throw bad(`${a.cmd} is not served by this collection`);
 }
 
 // ----------------------------------------------------------------------------
-// HTTP serve — one I/O-agnostic core (resolve) behind three adapters:
-//   - serve(cfg)              standalone Node http.Server (and a Pages-router
-//                             listener).
-//   - createNextHandler(cfg)  Next.js App-Router Route Handler (Web Request ->
-//                             Response), drop-in at app/<base>/[...slug]/route.ts.
-//   - serverDb(schema, db)    (above) raw trusted db for handler code.
-//
-// JWT @-binding, owner-scope, permissions and the closed command vocabulary are
-// enforced once, in resolve(). The route prefix (default "/api") is configurable
-// (cfg.basePath); under Next.js the catch-all segments are used directly, so the
-// prefix is simply the folder you mount the handler in.
+// serverDb — trusted, typed access: no JWT, no scope, no limits.
 // ----------------------------------------------------------------------------
 
-const DATA_COMMANDS = new Set([
-  "hget", "hset", "hsetnx", "hdel", "del", "hexists", "hgetall",
-  "hkeys", "hvals", "hlen", "hincrby", "hincrbyfloat", "hmset", "hmget", "count", "find", "findone", "sql",
-  "hrandfield", "hscan", "hscannovalues",
-  "strget", "strset", "strsetall", "strgetall", "strdel",
-  "sadd", "srem", "smembers", "sismember", "scard",
-  "lpush", "rpush", "lpop", "rpop", "lrange", "llen", "lindex", "lset", "lrem", "ltrim", "linsertbefore", "linsertafter",
-  "zadd", "zrem", "zscore", "zcard", "zcount", "zincrby", "zrange", "zrevrange", "zrangebyscore", "zrevrangebyscore",
-  "zrank", "zrevrank", "zpopmin", "zpopmax", "zremrangebyrank", "zremrangebyscore",
-]);
-const STREAM_COMMANDS = new Set(["watch"]);
-const ROUTED_COMMANDS = new Set([...DATA_COMMANDS, ...STREAM_COMMANDS]);
+/** Server code also gets as(owner) on entry collections: one user's private keys, as that
+ * user sees them over HTTP. */
+export type ServerApi<C> = C extends Entries<any, any> ? DbApi<C> & { as(owner: string | number): DbApi<C> } : DbApi<C>;
+export type ServerDb<M extends Record<string, Collection<any>>> = { [K in keyof M]: ServerApi<M[K]> };
 
-/** Commands that address a single entry and therefore require ?f=. */
-const KEYED_COMMANDS = new Set([
-  "hget", "hset", "hsetnx", "hexists", "hincrby", "hincrbyfloat",
-  "strget", "strset",
-  "sadd", "srem", "smembers", "sismember", "scard",
-  "lpush", "rpush", "lpop", "rpop", "lrange", "llen", "lindex", "lset", "lrem", "ltrim",
-  "linsertbefore", "linsertafter",
-  "zadd", "zrem", "zscore", "zcard", "zcount", "zincrby", "zrange", "zrevrange",
-  "zrangebyscore", "zrevrangebyscore", "zrank", "zrevrank", "zpopmin", "zpopmax",
-  "zremrangebyrank", "zremrangebyscore",
-]);
+function hashApi(coll: Collection<any>, name: string, back: () => KvBackend): HashApi<any> {
+  const w = (key: string, v: unknown): Doc => stripId(prepareWrite(coll, v as Doc, { trusted: true, ctx: { field: key } }));
+  const hget = (key: string): Promise<any> => back().get(name, key, null);
+  const hset = async (key: string, value: unknown): Promise<string> => {
+    await back().put(name, { [key]: w(key, value) }, null);
+    return key;
+  };
+  const hdel = (...keys: string[]): Promise<number> => back().del(name, keys, null);
+  const page = (cursor = "0", match = "*", count = 10) => back().scan(name, match, cursor, Math.max(count, 1), null);
+  return {
+    hget, hset, get: hget, set: hset, hdel, del: hdel,
+    hsetnx: (key, value) => back().putIfAbsent(name, key, w(key, value)),
+    save: (value) => {
+      const id = (value as Doc)._id;
+      if (id === undefined || id === null) throw new Error("save: value has no _id");
+      return hset(String(id), value);
+    },
+    hexists: async (key) => (await hget(key)) !== null,
+    hgetall: () => back().all(name, null) as any,
+    hkeys: () => back().ids(name, null),
+    hvals: () => back().find(name, {}, {}, null) as any,
+    hlen: () => back().count(name, null),
+    hincrby: async (key, field, n) => {
+      if (!Number.isSafeInteger(n)) throw bad("hincrby needs an integer; use hincrbyfloat");
+      return Number(await back().incr(name, key, field, n, null, (v) => numberProblem(coll.shape, field, v)));
+    },
+    hincrbyfloat: async (key, field, n) => Number(await back().incr(name, key, field, n, null, (v) => numberProblem(coll.shape, field, v))),
+    hmset: (entries) => back().put(name, Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, w(k, v)])), null),
+    hmget: async (keys) => (await back().getMany(name, keys)).map((raw, i) => back().view(keys[i], raw, null)) as any,
+    hrandfield: (count = 1) => back().sample(name, Math.max(count, 1), null),
+    hscan: async (...x) => { const r = await page(...x); return { cursor: r.cursor, keys: r.ids, values: r.docs as any }; },
+    hscannovalues: async (...x) => { const r = await page(...x); return { cursor: r.cursor, keys: r.ids }; },
+    count: async (filter) => back().countFilter(name, safeFilter(filter), null),
+    find: async (filter, o = {}) => back().find(name, safeFilter(filter),
+      { sort: o.sort && sortKeysFromMap(o.sort), skip: o.skip, limit: o.limit, projection: o.projection }, null) as any,
+    findone: async (filter) => ((await back().find(name, safeFilter(filter), { limit: 1 }, null))[0] ?? null) as any,
+    sql: async (statement) => {
+      const s = parseSelect(statement, name);
+      if (s.count) throw bad("sql() got SELECT COUNT(*); use sqlCount()");
+      return back().find(name, s.filter, s.q, null) as any;
+    },
+    sqlCount: async (statement) => {
+      const s = parseSelect(statement, name);
+      if (!s.count) throw bad("sqlCount() needs SELECT COUNT(*); use sql()");
+      return back().countFilter(name, s.filter, null);
+    },
+    watch: (onEvent) => back().watch(name, null, (ev) => onEvent(wireEvent(ev.op, ev.id, ev.doc))),
+  };
+}
 
-/** Commands that take one or more ?f= keys. */
-const MULTIKEY_COMMANDS = new Set(["hdel", "del", "hmget", "strdel"]);
+const wireEvent = (type: WatchEvent<any>["type"], id: string, doc: Doc | null): WatchEvent<any> => ({ type, key: id, id, doc });
 
-/** The mutating commands; POST-only. Mirrors Go's writeCommands. */
-const WRITE_COMMANDS = new Set([
-  "hset", "hsetnx", "hdel", "del", "hmset", "hincrby", "hincrbyfloat",
-  "strset", "strsetall", "strdel",
-  "sadd", "srem",
-  "lpush", "rpush", "lpop", "rpop", "lset", "lrem", "ltrim", "linsertbefore", "linsertafter",
-  "zadd", "zrem", "zincrby", "zpopmin", "zpopmax", "zremrangebyrank", "zremrangebyscore",
-]);
+/** The datasource a schema's collections live in: one backend for all of them, or one
+ * chosen by name (`.inDb(name)`; "default" otherwise). */
+export type BackendSource = KvBackend | ((datasource: string) => KvBackend);
+
+/** Trusted, typed access to a schema's collections, for API handlers and server code.
+ * No owner scope and no JWT: full access. */
+export function serverDb<M extends Record<string, Collection<any>>>(schema: M, source: BackendSource): ServerDb<M> {
+  const pick = typeof source === "function" ? source : () => source;
+  const out: Record<string, unknown> = {};
+  for (const [key, coll] of Object.entries(schema)) {
+    const name = nameOf(key, coll);
+    const back = () => pick(coll.opts.db ?? "default");
+    if ((coll.opts.kind ?? "hash") === "hash") {
+      registerIndexes(back(), name, coll);
+      out[key] = hashApi(coll, name, back);
+    } else out[key] = serverEntries(back, coll, name);
+  }
+  return out as ServerDb<M>;
+}
+
+function nameOf(key: string, coll: Collection<any>): string {
+  const name = coll.opts.name ?? key;
+  const why = nameProblem(name);
+  if (why) throw new Error(`dopdb: ${why}`);
+  return name;
+}
+
+function registerIndexes(b: KvBackend, name: string, coll: Collection<any>): void {
+  const unique = Object.entries(coll.shape as Record<string, { rules: { unique: boolean } }>).filter(([, x]) => x.rules.unique).map(([k]) => k);
+  b.registerIndexes(name, { owner: coll.opts.ownerField, unique });
+}
+
+/** Declare every index the schema carries. serve() and serverDb() do this themselves.
+ * `unique` is enforced; asc/desc/text are accepted and mean nothing on a key/value store. */
+export async function ensureIndexes(schema: Record<string, Collection<any>>, backend: KvBackend): Promise<void> {
+  for (const [key, coll] of Object.entries(schema)) {
+    if ((coll.opts.kind ?? "hash") === "hash") registerIndexes(backend, nameOf(key, coll), coll);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// HTTP: one transport-neutral core (resolve) behind two adapters, Node's http and the
+// Web Request/Response that Next.js uses.
+// ----------------------------------------------------------------------------
 
 /** A datasource: either an already-open backend, or the connection details to
- * open one. `namespace` is the KVRocks stand-in for a Mongo database name — it
- * prefixes every key this datasource writes. */
+ * open one. `namespace` prefixes every key this datasource writes. */
 export type KvSource = KvBackend | KvConn;
 
-export interface ServeConfig {
+export interface ServeConfig<M extends Record<string, Collection<any>> = Record<string, Collection<any>>> {
   /** The single schema map. */
-  schema: Record<string, Collection<any>>;
+  schema: M;
   /** A single datasource (registered as "default"); or omit and use datasources. */
   kvrocks?: KvSource;
   /** Several named datasources; a request selects one with ?ds=<name>. */
@@ -944,9 +538,9 @@ export interface ServeConfig {
   dev?: boolean;
 }
 
-export interface DopdbServer {
-  /** Raw trusted db (same one your handlers use). */
-  db: Db<any>;
+export interface DopdbServer<M extends Record<string, Collection<any>> = any> {
+  /** The trusted db (the one your API handlers get), typed by the schema. */
+  db: ServerDb<M>;
   /** Node request listener: `createServer(server.listener)` (also usable from a
    * Pages-router API route). */
   listener: (req: IncomingMessage, res: ServerResponse) => void;
@@ -957,164 +551,78 @@ export interface DopdbServer {
   close(): Promise<void>;
 }
 
-type RouteResult =
-  | { kind: "data"; cmd: string; coll: string }
-  | { kind: "api"; name: string };
+type RouteResult = { kind: "data"; cmd: string; coll: string } | { kind: "api"; name: string };
 
-// Engine-neutral request, built by each adapter from its native request type.
 interface ReqInput {
   method: string;
   url: URL;
   header: (name: string) => string | undefined;
   remoteAddr: string;
   bodyText: string;
-  /** Pre-split path segments after the mount point (Next.js catch-all); when
-   * present the basePath parser is bypassed (prefix-agnostic). */
+  /** Path segments after the mount point (Next.js catch-all); bypasses basePath. */
   segments?: string[];
 }
 
-// resolve()'s result: either a finished JSON response, or a watch directive the
-// adapter turns into an SSE stream in its own transport.
+/** Either a finished JSON answer, or a stream to open. */
 type Outcome =
   | { kind: "json"; status: number; body: unknown }
-  | { kind: "watch"; backend: KvBackend; coll: string; scope: Filter };
+  | { kind: "watch"; open: (sink: Sink) => Promise<() => void> };
+
+interface Sink { event(json: string): void; end(): void }
 
 interface Runtime {
-  db: Db<any>;
+  db: ServerDb<any>;
   specs: CollectionSpec[];
   cors?: string[];
   resolve(input: ReqInput): Promise<Outcome>;
+  /** End every open stream; close() does it too. */
+  endWatches(): void;
   close(): Promise<void>;
 }
 
-function ownerScope(coll: Collection<any>, claims: Claims): Filter {
-  const ownerField = coll.opts.ownerField;
-  if (!ownerField) return {};
-  const bound = coll.shape[ownerField]?.rules.bind;
-  const claimName = bound ?? ownerField;
-  const v = claims[claimName];
-  if (v === undefined || v === null) throw new UnauthorizedError(`authentication required (claim "${claimName}")`);
-  return { [ownerField]: v };
-}
-
-function sendJSON(res: ServerResponse, status: number, body: unknown): void {
-  const s = JSON.stringify(body ?? null);
-  res.statusCode = status;
-  res.setHeader("Content-Type", "application/json");
-  res.end(s);
-}
-
-function sendError(res: ServerResponse, e: unknown): void {
-  if (e instanceof DopdbError) {
-    sendJSON(res, e.status, { error: e.message, code: e.code });
-  } else {
-    sendJSON(res, 500, { error: (e as Error)?.message ?? "internal error", code: "error" });
-  }
-}
-
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let data = "";
-    let size = 0;
-    req.on("data", (c) => {
-      size += (c as Buffer).length;
-      if (size > MAX_BODY) {
-        reject(new PayloadTooLargeError());
-        req.destroy();
-        return;
-      }
-      data += c;
-    });
-    req.on("end", () => resolve(data));
-    req.on("error", reject);
-  });
-}
-
-// ---- route parsing -----------------------------------------------------------
-
-function routeSegments(segs: string[]): RouteResult | null {
+function routeSegments(segs: string[], decode = true): RouteResult {
   const s = segs.filter(Boolean).map((x) => {
-    try { return decodeURIComponent(x); } catch { return x; }
+    if (!decode) return x;
+    try { return decodeURIComponent(x); } catch { throw bad("malformed path"); }
   });
-  if (s.length === 0) return null;
-  // Any 2+ segment path is a data-command route (/api/<cmd>/<coll>).
-  // Unknown commands are caught at line 667 → 400 validation error.
-  if (s.length >= 2) {
-    return { kind: "data", cmd: s[0].toLowerCase(), coll: s[1] };
-  }
-  return { kind: "api", name: s.join("/") };
+  if (s.length === 1) return { kind: "api", name: s[0] };
+  if (s.length === 2) return { kind: "data", cmd: s[0].toUpperCase(), coll: s[1] };
+  throw bad(s.length ? "url has too many segments" : "url must be /api/<cmd>/<coll> (data) or /api/<name> (api)");
 }
 
-function routePath(pathname: string, basePath: string): RouteResult | null {
+function routePath(pathname: string, basePath: string): RouteResult {
   const marker = basePath.endsWith("/") ? basePath : basePath + "/";
   const i = pathname.indexOf(marker);
-  if (i < 0) return null;
-  const rest = pathname.slice(i + marker.length).replace(/\/+$/, "");
-  if (rest === "") return null;
-  return routeSegments(rest.split("/"));
+  return routeSegments(i < 0 ? [] : pathname.slice(i + marker.length).split("/"));
 }
 
-// ---- shared SSE pump ---------------------------------------------------------
-
-interface SSESink {
-  write(s: string): void;
-  close(): void;
-  onAbort(cb: () => void): void;
-}
-
-// streamWatch subscribes to the collection's change channel and pumps SSE lines
-// into a transport-neutral sink. Shared by the Node and Web adapters. Scoped
-// watchers never see deletes (no document to scope on).
-//
-// Redis pub/sub has no replay, so there is no resume token and no SSE `id:`
-// line: a reconnect starts fresh and events during the gap are missed. That is
-// weaker than a change-stream resume token and is called out in docs/02-http.md.
-async function streamWatch(b: KvBackend, coll: string, scope: Filter, sink: SSESink): Promise<void> {
-  let unsubscribe: (() => Promise<void>) | null = null;
-  let finished = false;
-  const finish = () => {
-    if (finished) return;
-    finished = true;
-    clearInterval(ping);
-    void unsubscribe?.();
-    sink.close();
-  };
-  const ping = setInterval(() => {
-    try { sink.write(": ping\n\n"); } catch { finish(); }
-  }, 25000);
-  sink.onAbort(finish);
-  try {
-    unsubscribe = await subscribeChanges(b, coll, scope, (ev) => {
-      try { sink.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { finish(); }
-    });
-  } catch {
-    try { sink.write(`event: error\ndata: {"code":"watch_error"}\n\n`); } catch { /* gone */ }
-    finish();
-    return;
+/** Render any failure as {status, body}. */
+function errorOutcome(e: unknown, what: string): { status: number; body: unknown } {
+  if (e instanceof DopdbError) {
+    const fields = e instanceof ValidationError && e.fields.length ? { fields: e.fields } : {};
+    return { status: e.status, body: { error: e.message, code: e.code, ...fields } };
   }
-  sink.write(": connected\n\n");
+  // The text of an unexpected error names hosts, keys and types. It belongs in the log.
+  console.error(`dopdb: ${what}:`, e);
+  return { status: 500, body: { error: "internal error", code: "error" } };
 }
-
-// ---- the runtime (shared by every adapter) ----------------------------------
 
 async function buildRuntime(cfg: ServeConfig): Promise<Runtime> {
-  // Validate schema config BEFORE any side effects (connecting). Fail-closed:
-  // a row-scoped collection MUST bind its owner field to an identity claim, or
-  // prepareWrite never sets the owner and the {owner:@uid} predicate matches
-  // nothing — scoping would silently break. Reject at startup; needs no server.
-  for (const key of Object.keys(cfg.schema)) {
-    const c = cfg.schema[key];
+  // Check the configuration before any connection is opened.
+  const byName = new Map<string, Collection<any>>();
+  for (const [key, c] of Object.entries(cfg.schema)) {
+    const name = nameOf(key, c);
+    if (byName.has(name)) throw new Error(`dopdb serve: two collections are named "${name}"`);
+    byName.set(name, c);
     const of = c.opts.ownerField;
-    if (of && !c.shape[of]?.rules.bind) {
+    if ((c.opts.kind ?? "hash") === "hash" && of && !c.shape[of]?.rules.bind) {
       throw new Error(
-        `dopdb serve: collection "${c.opts.name ?? key}" declares ownerField "${of}" but that field is not bound ` +
+        `dopdb serve: collection "${name}" declares ownerField "${of}" but that field is not bound ` +
         `to a claim (declare it as f.string().bind("uid")). Owner scope would silently fail otherwise.`,
       );
     }
   }
 
-  // Datasource registry: name -> backend. A single `kvrocks` registers as
-  // "default"; `datasources` registers several. ?ds=<name> selects one per request.
   const dbs = new Map<string, KvBackend>();
   const owned: KvBackend[] = [];
   const open = (src: KvSource): KvBackend => {
@@ -1123,305 +631,132 @@ async function buildRuntime(cfg: ServeConfig): Promise<Runtime> {
     owned.push(b);
     return b;
   };
-  if (cfg.datasources) for (const d of cfg.datasources) dbs.set(d.name, open(d.kvrocks));
-  if (cfg.kvrocks) dbs.set("default", open(cfg.kvrocks));
-  if (!dbs.has("default")) {
-    const first = dbs.keys().next().value as string | undefined;
-    if (!first) throw new Error("dopdb serve: no datasources configured");
-    dbs.set("default", dbs.get(first)!);
-  }
-  const defaultDb = dbs.get("default")!;
+  const closeOwned = async (): Promise<void> => { for (const b of owned) await b.close(); };
 
-  for (const d of dbs.values()) await ensureIndexes(cfg.schema, d);
-  const rawDb = serverDb(cfg.schema, defaultDb);
-  const specs = Object.keys(cfg.schema).map((n) => specOf(n, cfg.schema[n]));
-  const basePath = cfg.basePath ?? "/api";
-
-  // Permission gate: explicit `permit` wins; else the Permissions map; else
-  // DENY-ALL (the secure default — grants must be explicit).
-  const gate: (cmd: string, coll: string, claims: Claims) => boolean =
-    cfg.permit ?? (cfg.permissions ? (cmd, coll) => cfg.permissions!.allowed(cmd, coll) : () => false);
-
-  // Resolve collections by their public name (.named() value, or the map key).
-  const byName = new Map<string, { coll: Collection<any>; storage: string }>();
-  for (const key of Object.keys(cfg.schema)) {
-    const coll = cfg.schema[key];
-    const storage = coll.opts.name ?? key;
-    byName.set(storage, { coll, storage });
-  }
-
-  // httpOn bitmask check (mirrors Go dopdb.HttpAllowed): a collection's
-  // .httpOn(...) flags are the primary grant for data commands; the `gate`
-  // (permit / permissions / deny-all) still applies as a fallback / override.
-  const httpAllows = (cmd: string, coll: string): boolean => {
-    const perm = byName.get(coll)?.coll.opts.httpPerm ?? 0n;
-    const bit = CMD_BIT[cmd.toUpperCase()] ?? 0n;
-    return bit !== 0n && (perm & bit) !== 0n;
-  };
-
-  async function resolve(input: ReqInput): Promise<Outcome> {
-    const r = input.segments ? routeSegments(input.segments) : routePath(input.url.pathname, basePath);
-    if (!r) return { kind: "json", status: 404, body: { error: "not a dopdb route", code: "not_found" } };
-
-    // Verify JWT (if present).
-    let claims: Claims = {};
-    const auth = input.header("authorization")?.replace(/^Bearer\s+/i, "");
-    if (auth) {
-      if (!cfg.jwtSecret) throw new UnauthorizedError("server has no JWT secret configured");
-      claims = verifyJWT(auth, cfg.jwtSecret);
+  try {
+    for (const d of cfg.datasources ?? []) dbs.set(d.name, open(d.kvrocks));
+    if (cfg.kvrocks) dbs.set("default", open(cfg.kvrocks));
+    if (!dbs.has("default")) {
+      const first = [...dbs.values()][0];
+      if (!first) throw new Error("dopdb serve: no datasources configured");
+      dbs.set("default", first);
     }
+    // A namespace still on the old layout must stop the server from starting, not surface
+    // later as an empty database.
+    for (const b of new Set(dbs.values())) {
+      await b.open();
+      await ensureIndexes(cfg.schema, b);
+    }
+    const sourceOf = (name: string): KvBackend => {
+      const b = dbs.get(name);
+      if (!b) throw new Error(`dopdb serve: no datasource named "${name}" is configured`);
+      return b;
+    };
+    const db = serverDb(cfg.schema, sourceOf);
+    const specs = Object.keys(cfg.schema).map((n) => specOf(n, cfg.schema[n]));
+    const basePath = cfg.basePath ?? "/api";
 
-    const method = input.method.toUpperCase();
-    const bodyText = input.bodyText;
+    // A collection's .httpOn(...) bits are the primary grant; permit or the Permissions
+    // map can add to them. Nothing declared means nothing allowed.
+    const gate: (cmd: string, coll: string, claims: Claims) => boolean =
+      cfg.permit ?? ((cmd, coll) => cfg.permissions?.allowed(cmd, coll) ?? false);
 
-    if (r.kind === "api") {
-      if (!gate("API", r.name, claims)) throw new ForbiddenError(`not permitted: API::${r.name}`);
-      const params: Record<string, unknown> = {};
-      input.url.searchParams.forEach((v, k) => (params[k] = v));
-      if (bodyText) {
-        try { Object.assign(params, JSON.parse(bodyText)); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
+    const resolve = async (input: ReqInput): Promise<Outcome> => {
+      const r = input.segments ? routeSegments(input.segments, false) : routePath(input.url.pathname, basePath);
+      let claims: Claims = {};
+      const auth = input.header("authorization")?.replace(/^Bearer\s+/i, "").trim();
+      if (auth) {
+        if (!cfg.jwtSecret) { console.error("dopdb: a token was sent but no JWT secret is configured"); throw new UnauthorizedError("invalid token"); }
+        // one message for every reason: the details only help someone probing
+        try { claims = verifyJWT(auth, cfg.jwtSecret); } catch { throw new UnauthorizedError("invalid token"); }
       }
-      for (const k of Object.keys(params)) if (k.startsWith("@")) delete params[k];
-      const ctx: ApiContext = { claims };
-      const out = await runEndpoint(r.name, params, ctx);
-      return { kind: "json", status: 200, body: out ?? null };
-    }
-
-    if (!ROUTED_COMMANDS.has(r.cmd)) return { kind: "json", status: 400, body: { error: `unknown command: ${r.cmd}`, code: "validation" } };
-
-    // Method enforcement. The protocol has always said reads are GET and writes
-    // are POST; nothing enforced it, so `GET /api/del/notes?f=n1` deleted data.
-    // That matters beyond tidiness: a write reachable by GET is reachable by a
-    // link — mail scanners, browser prefetch, CDN prefetch and shared proxies all
-    // follow those, carrying whatever Authorization header the client attached,
-    // and the URL lands in caches and access logs.
-    if (WRITE_COMMANDS.has(r.cmd) && method !== "POST") {
-      return { kind: "json", status: 405, body: { error: `${r.cmd.toUpperCase()} is a write; use POST`, code: "method_not_allowed" } };
-    }
-    if (method !== "GET" && method !== "POST") {
-      return { kind: "json", status: 405, body: { error: `unsupported method ${method}`, code: "method_not_allowed" } };
-    }
-    // The permission gate runs BEFORE the registration lookup, as it does in Go.
-    // Answering "no such collection" to a caller who was never granted anything
-    // on it turns the endpoint into a collection-name oracle; "not permitted" is
-    // both the safer answer and the one the other engine gives.
-    if (!httpAllows(r.cmd, r.coll) && !gate(r.cmd, r.coll, claims)) {
-      throw new ForbiddenError(`not permitted: ${r.cmd}::${r.coll}`);
-    }
-    const entry = byName.get(r.coll);
-    if (!entry) return { kind: "json", status: 404, body: { error: `collection not registered: ${r.coll}`, code: "not_found" } };
-    const coll = entry.coll;
-
-    const scope = ownerScope(coll, claims);
-    const ds = input.url.searchParams.get("ds") || "default";
-    const backend = dbs.get(ds) ?? defaultDb;
-
-    if (r.cmd === "watch") {
-      // No resume token: Redis pub/sub does not replay, so Last-Event-ID is
-      // deliberately ignored rather than silently pretending to resume.
-      return { kind: "watch", backend, coll: entry.storage, scope };
-    }
-
-    // Request context for @-resolution: verified claims + server-injected context.
-    // Client-supplied @-keys never enter here, so identity can't be forged.
-    const ctx: Record<string, unknown> = {
-      ...claims,
-      collection: r.coll,
-      remoteAddr: input.remoteAddr,
-      host: input.header("host") ?? input.url.host ?? "",
-      method,
-      path: input.url.pathname,
-      rawQuery: input.url.search.replace(/^\?/, ""),
+      if (r.kind === "api") return { kind: "json", status: 200, body: await callApi(r.name, input, claims, gate) };
+      const { t, a, cmd } = authorize(r, input, claims);
+      if (cmd.name === "WATCH") {
+        return {
+          kind: "watch",
+          open: (sink) => t.b.watch(t.name, t.scope, (ev) => sink.event(toJSON(wireEvent(ev.op, ev.id, ev.doc))), () => sink.end()),
+        };
+      }
+      return { kind: "json", status: 200, body: await (cmd.kind === "hash" ? execHash(t, a) : execEntries(t, a)) };
     };
 
-    const resolveKey = (raw: string): string => {
-      if (!raw.startsWith("@")) return raw;
-      const v = resolveToken(raw, ctx);
-      if (v === undefined || v === null) throw new UnauthorizedError(`cannot resolve key token "${raw}"`);
-      return String(v);
+    /** Everything that stands between a request and a collection, in the order Go checks
+     * it too: command, method, permission, collection, kind, datasource, caller, keys.
+     * Permission comes before existence, so a caller with no grant cannot use the answers
+     * to find out which collections there are. */
+    const authorize = (r: { cmd: string; coll: string }, input: ReqInput, claims: Claims): { t: Target; a: Args; cmd: Command } => {
+      const cmd = COMMAND.get(r.cmd);
+      if (!cmd) throw bad(`unknown command: ${r.cmd}`);
+      const method = input.method.toUpperCase();
+      // A write reachable by GET is reachable by a link, and mail scanners, prefetchers and
+      // shared proxies follow links.
+      if (cmd.write && method !== "POST") throw new MethodNotAllowedError(`${cmd.name} is a write; use POST`);
+      if (method !== "GET" && method !== "POST") throw new MethodNotAllowedError(`unsupported method ${method}`);
+      const coll = byName.get(r.coll);
+      if (((coll?.opts.httpPerm ?? 0n) & cmd.bit) === 0n && !gate(cmd.name.toLowerCase(), r.coll, claims)) {
+        throw new ForbiddenError(`not permitted: ${cmd.name}::${r.coll}`);
+      }
+      if (!coll) throw new NotFoundError(`collection not registered: ${r.coll}`);
+      const kind = coll.opts.kind ?? "hash";
+      if (kind !== cmd.kind) throw new NotFoundError(`${cmd.name} needs a ${cmd.kind} collection; ${r.coll} is a ${kind} collection`);
+      const ds = input.url.searchParams.get("ds") || coll.opts.db || "default";
+      const b = dbs.get(ds);
+      if (!b) throw bad(`unknown datasource: ${ds}`);
+      const scope = scopeOf(coll, claims);
+      if (scope === undefined) throw new UnauthorizedError(`authentication required for ${r.coll}`);
+      const keys = cmd.key === "none" ? [] : input.url.searchParams.getAll("f").map((k) => resolveKey(k, claims));
+      if (cmd.key !== "none" && !keys[0]) throw bad(`${cmd.name} requires ?f=`);
+      // For @-binding: the claims, then the server's own values, which claims cannot replace.
+      const ctx: Doc = {
+        ...claims, key: r.coll, collection: r.coll, field: keys[0], remoteAddr: input.remoteAddr,
+        host: input.header("host") ?? input.url.host, method, path: input.url.pathname, rawQuery: input.url.search.replace(/^\?/, ""),
+      };
+      return { cmd, t: { coll, name: r.coll, b, scope, ctx }, a: new Args(cmd.name, keys, input.url.searchParams, input.bodyText) };
     };
-    const rawKey = input.url.searchParams.get("f");
-    const key = rawKey != null ? resolveKey(rawKey) : undefined;
-    const keys = input.url.searchParams.getAll("f").map(resolveKey);
 
-    // A missing ?f= used to leave key === undefined, which ioredis serialises to
-    // the empty string — so the write landed under field "" and was invisible to
-    // every later read by key, while Go answered 400 for the same request.
-    if (KEYED_COMMANDS.has(r.cmd) && (key === undefined || key === "")) {
-      return { kind: "json", status: 400, body: { error: `${r.cmd} requires ?f=`, code: "validation" } };
-    }
-    if (MULTIKEY_COMMANDS.has(r.cmd) && keys.length === 0) {
-      return { kind: "json", status: 400, body: { error: `${r.cmd} requires at least one ?f=`, code: "validation" } };
-    }
-    if (key !== undefined) ctx.field = key; // @field default → the record key
-
-    const stripForged = (o: Record<string, unknown>): Record<string, unknown> => {
-      for (const k of Object.keys(o)) if (k.startsWith("@")) delete o[k];
-      return o;
+    return {
+      db, specs, cors: cfg.cors, resolve,
+      endWatches: () => { for (const b of dbs.values()) b.endWatches(); },
+      close: closeOwned,
     };
-
-    let value: Doc | undefined;
-    if (r.cmd === "hset" || r.cmd === "hsetnx") {
-      let body: Doc = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      value = prepareWrite(coll, stripForged(body), { ctx });
-    }
-
-    let entries: Record<string, Doc> | undefined;
-    let members: unknown[] | undefined;
-    let items: unknown[] | undefined;
-    let item: unknown;
-    let pivot: unknown;
-    let pairs: Record<string, number> | undefined;
-    if (r.cmd === "hmset") {
-      let body: Record<string, Doc> = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      entries = {};
-      for (const [k, v] of Object.entries(body)) {
-        const ectx = { ...ctx, field: k };
-        entries[k] = prepareWrite(coll, stripForged(v as Record<string, unknown>), { ctx: ectx }) as Doc;
-      }
-    }
-
-    if (r.cmd === "strset") {
-      let body: Doc = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      value = body.v as Doc; // raw value, no @-binding
-    }
-    if (r.cmd === "strsetall") {
-      let body: Record<string, unknown> = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      entries = body as Record<string, Doc>; // {key:value} raw
-    }
-    if (r.cmd === "sadd" || r.cmd === "srem" || r.cmd === "zrem") {
-      let body: { members?: unknown[] } = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      members = body.members;
-    }
-    if (r.cmd === "lpush" || r.cmd === "rpush") {
-      let body: { items?: unknown[] } = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      items = body.items;
-    }
-    if (r.cmd === "lset" || r.cmd === "lrem" || r.cmd === "linsertbefore" || r.cmd === "linsertafter") {
-      let body: { item?: unknown; pivot?: unknown } = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      item = body.item;
-      pivot = body.pivot;
-    }
-    if (r.cmd === "zadd") {
-      let body: Record<string, unknown> = {};
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid JSON body", code: "validation" } }; }
-      }
-      pairs = {} as Record<string, number>;
-      for (const [k, v] of Object.entries(body)) {
-        const n = typeof v === "number" ? v : Number(v);
-        if (Number.isFinite(n)) (pairs as Record<string, number>)[k] = n;
-      }
-    }
-
-    // A SQL statement is not JSON, so both a raw body and {"sql":"..."} are
-    // accepted; ?q= carries it on a GET.
-    let sqlText: string | undefined;
-    if (r.cmd === "sql") {
-      sqlText = input.url.searchParams.get("q") ?? undefined;
-      if (!sqlText && bodyText) {
-        try {
-          const wrapper = JSON.parse(bodyText) as { sql?: string };
-          sqlText = typeof wrapper?.sql === "string" ? wrapper.sql : bodyText;
-        } catch {
-          sqlText = bodyText;
-        }
-      }
-      if (!sqlText || !sqlText.trim()) {
-        return { kind: "json", status: 400, body: { error: 'sql requires ?q=<statement> or a body of {"sql":"..."}', code: "validation" } };
-      }
-    }
-
-    let filter: Filter | undefined;
-    if (r.cmd === "find" || r.cmd === "findone" || r.cmd === "count") {
-      if (bodyText) {
-        try { filter = JSON.parse(bodyText); }
-        catch { return { kind: "json", status: 400, body: { error: "invalid filter json", code: "validation" } }; }
-      }
-    }
-
-    const opt: FindOpt = {};
-    const lim = input.url.searchParams.get("limit");
-    const skp = input.url.searchParams.get("skip");
-    const srt = input.url.searchParams.get("s");
-    const prj = input.url.searchParams.get("p");
-    if (lim) opt.limit = parseInt(lim, 10);
-    if (skp) opt.skip = parseInt(skp, 10);
-    try {
-      if (srt) { opt.sort = JSON.parse(srt); checkSortProj(opt.sort, "sort"); }
-      if (prj) { opt.projection = JSON.parse(prj); checkSortProj(opt.projection, "projection"); }
-    } catch (e) {
-      const msg = e instanceof ValidationError ? e.message : "invalid sort/projection json";
-      return { kind: "json", status: 400, body: { error: msg, code: "validation" } };
-    }
-
-    const out = await exec(backend, entry.storage, r.cmd, {
-      key,
-      keys,
-      value,
-      entries,
-      filter,
-      field: input.url.searchParams.get("field") ?? undefined,
-      n: input.url.searchParams.has("n") ? Number(input.url.searchParams.get("n"))
-        : input.url.searchParams.has("expiration") ? Number(input.url.searchParams.get("expiration"))
-        : undefined,
-      cursor: input.url.searchParams.has("cursor") ? input.url.searchParams.get("cursor") ?? undefined : undefined,
-      count: input.url.searchParams.has("count") ? Number(input.url.searchParams.get("count")) : undefined,
-      match: input.url.searchParams.get("match") ?? undefined,
-      members,
-      member: input.url.searchParams.get("member") ?? undefined,
-      items, item, pivot,
-      index: input.url.searchParams.has("index") ? Number(input.url.searchParams.get("index")) : undefined,
-      start: input.url.searchParams.has("start") ? Number(input.url.searchParams.get("start")) : undefined,
-      stop: input.url.searchParams.has("stop") ? Number(input.url.searchParams.get("stop")) : undefined,
-      pairs,
-      min: input.url.searchParams.has("min") ? Number(input.url.searchParams.get("min")) : undefined,
-      max: input.url.searchParams.has("max") ? Number(input.url.searchParams.get("max")) : undefined,
-      withscores: input.url.searchParams.get("withscores") === "true" || input.url.searchParams.get("withscores") === "1",
-      sql: sqlText,
-      opt,
-    }, scope);
-    return { kind: "json", status: 200, body: out ?? null };
+  } catch (e) {
+    await closeOwned();
+    throw e;
   }
-
-  async function close(): Promise<void> {
-    for (const b of owned) await b.close();
-  }
-
-  return { db: rawDb, specs, cors: cfg.cors, resolve, close };
 }
 
-// ---- Node adapter (standalone http.Server + Pages-router listener) ----------
+/** null: not scoped. undefined: scoped, but the claims identify nobody — deny. */
+function scopeOf(coll: Collection<any>, claims: Claims): Scope | undefined {
+  const field = coll.opts.ownerField;
+  if (!field) return null;
+  const claim = coll.shape[field]?.rules.bind ?? field;
+  const owner = Object.hasOwn(claims, claim) ? identity(claims[claim]) : null;
+  return owner === null ? undefined : { field, owner };
+}
+
+async function callApi(name: string, input: ReqInput, claims: Claims, gate: (cmd: string, coll: string, claims: Claims) => boolean): Promise<unknown> {
+  if (!gate("API", name, claims)) throw new ForbiddenError(`not permitted: API::${name}`);
+  let arg: unknown;
+  if (input.bodyText.trim()) {
+    try { arg = JSON.parse(input.bodyText); } catch { throw bad("invalid JSON body"); }
+  }
+  if (arg === undefined || isObj(arg)) {
+    // the body wins over the query string, and neither can carry an @-key
+    const all = [...input.url.searchParams, ...Object.entries((arg as Doc | undefined) ?? {})];
+    arg = Object.fromEntries(all.filter(([k]) => !String(k).startsWith("@")));
+  }
+  const ctx: ApiContext = { claims };
+  try {
+    return (await runEndpoint(name, arg, ctx)) ?? null;
+  } catch (e) {
+    if (e instanceof DopdbError) throw e;
+    // an endpoint's own error is the application speaking to its client
+    throw new DopdbError((e as Error)?.message ?? "endpoint failed", 500, "error");
+  }
+}
+
+// ---- Node adapter -----------------------------------------------------------
 
 const SSE_HEADERS: Record<string, string> = {
   "Content-Type": "text/event-stream",
@@ -1429,74 +764,126 @@ const SSE_HEADERS: Record<string, string> = {
   Connection: "keep-alive",
   "X-Accel-Buffering": "no", // disable proxy buffering (nginx)
 };
+const JSON_HEADERS: Record<string, string> = { "Content-Type": "application/json", "X-Content-Type-Options": "nosniff" };
+const PING_MS = 25_000;
+/** A stream whose reader is this far behind is ended; the client reconnects and re-reads. */
+const MAX_LAG = 1 << 20;
 
-function applyCorsNode(cors: string[] | undefined, req: IncomingMessage, res: ServerResponse): boolean {
-  if (cors && cors.length) {
-    const origin = req.headers.origin as string | undefined;
-    const allow = cors.includes("*") ? "*" : origin && cors.includes(origin) ? origin : "";
-    if (allow) {
-      res.setHeader("Access-Control-Allow-Origin", allow);
-      res.setHeader("Vary", "Origin");
-      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID");
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    }
-  }
-  if ((req.method || "").toUpperCase() === "OPTIONS") {
-    res.writeHead(204);
-    res.end();
-    return true;
-  }
-  return false;
+function corsHeaders(cors: string[] | undefined, origin: string | undefined): Record<string, string> {
+  const allow = !cors?.length ? "" : cors.includes("*") ? "*" : origin && cors.includes(origin) ? origin : "";
+  if (!allow) return {};
+  return {
+    "Access-Control-Allow-Origin": allow,
+    Vary: "Origin",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, Last-Event-ID",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  };
+}
+
+/** Read the body as bytes and decode once. (Decoding chunk by chunk broke every character
+ * that straddled two of them: Chinese text arrived with U+FFFD in it.) */
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size <= MAX_BODY) chunks.push(c);
+      else {
+        // Keep reading a little so the client gets to see the 413, instead of a reset.
+        chunks.length = 0;
+        reject(new PayloadTooLargeError());
+        if (size > 16 * MAX_BODY) req.destroy();
+      }
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
 }
 
 async function nodeHandle(rt: Runtime, req: IncomingMessage, res: ServerResponse): Promise<void> {
-  if (applyCorsNode(rt.cors, req, res)) return;
+  const send = (status: number, body: unknown): void => {
+    let text: string;
+    try { text = toJSON(body); } catch (e) { console.error("dopdb: encoding a response:", e); status = 500; text = '{"error":"internal error","code":"error"}'; }
+    res.statusCode = status;
+    for (const [k, v] of Object.entries(JSON_HEADERS)) res.setHeader(k, v);
+    if (status === 405) res.setHeader("Allow", "POST");
+    if (status === 413) res.setHeader("Connection", "close");
+    res.end(text);
+  };
   const method = (req.method || "GET").toUpperCase();
-  const bodyText = method === "GET" || method === "HEAD" ? "" : await readBody(req);
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  const input: ReqInput = {
-    method,
-    url,
-    bodyText,
-    header: (n) => {
-      const v = req.headers[n.toLowerCase()];
-      return Array.isArray(v) ? v[0] : v;
-    },
-    remoteAddr: req.socket?.remoteAddress ?? "",
-  };
-  const outcome = await rt.resolve(input);
-  if (outcome.kind === "json") return sendJSON(res, outcome.status, outcome.body);
+  try {
+    for (const [k, v] of Object.entries(corsHeaders(rt.cors, req.headers.origin))) res.setHeader(k, v);
+    if (method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+    const out = await rt.resolve({
+      method,
+      url: new URL(req.url || "/", "http://localhost"),
+      bodyText: method === "GET" || method === "HEAD" ? "" : await readBody(req),
+      header: (n) => { const v = req.headers[n.toLowerCase()]; return Array.isArray(v) ? v[0] : v; },
+      remoteAddr: req.socket?.remoteAddress ?? "",
+    });
+    if (out.kind === "json") return send(out.status, out.body);
 
-  // watch → SSE over the Node response.
-  res.writeHead(200, SSE_HEADERS);
-  const sink: SSESink = {
-    write: (s) => { try { res.write(s); } catch { /* socket gone */ } },
-    close: () => { try { res.end(); } catch { /* already ended */ } },
-    onAbort: (cb) => req.on("close", cb),
-  };
-  await streamWatch(outcome.backend, outcome.coll, outcome.scope, sink);
+    // Subscribe first, answer second: a client that has seen the headers sees every change
+    // made after them.
+    let done = false, stop = (): void => {};
+    const ping = setInterval(() => { if (!done) res.write(": ping\n\n"); }, PING_MS);
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      clearInterval(ping);
+      stop();
+      if (res.headersSent) res.end();
+    };
+    res.on("close", finish);
+    try {
+      stop = await out.open({
+        event: (json) => {
+          if (done) return;
+          res.write(`data: ${json}\n\n`);
+          if (res.writableLength > MAX_LAG) finish();
+        },
+        end: finish,
+      });
+    } catch (e) { done = true; clearInterval(ping); throw e; }
+    if (done) { stop(); return; }
+    res.writeHead(200, SSE_HEADERS);
+    res.write(": connected\n\n");
+  } catch (e) {
+    const o = errorOutcome(e, `${method} ${req.url?.split("?")[0]}`);
+    if (!res.headersSent) send(o.status, o.body);
+    else res.end();
+  }
 }
 
 /** Start a standalone server (and/or obtain a Node request listener usable from
  * a Pages-router API route: `export default (req, res) => srv.listener(req, res)`). */
-export async function serve(cfg: ServeConfig): Promise<DopdbServer> {
+export async function serve<M extends Record<string, Collection<any>>>(cfg: ServeConfig<M>): Promise<DopdbServer<M>> {
   const rt = await buildRuntime(cfg);
-  const listener = (req: IncomingMessage, res: ServerResponse): void => {
-    nodeHandle(rt, req, res).catch((e) => sendError(res, e));
-  };
+  const listener = (req: IncomingMessage, res: ServerResponse): void => { void nodeHandle(rt, req, res); };
   let http: Server | undefined;
   if (cfg.port != null) {
-    http = createServer(listener);
-    await new Promise<void>((resolve) => http!.listen(cfg.port, resolve));
+    const srv = (http = createServer(listener));
+    try {
+      await new Promise<void>((resolve, reject) => { srv.once("error", reject).listen(cfg.port, resolve); });
+    } catch (e) { await rt.close(); throw e; } // e.g. the port is taken: an error, not a hang
     if (cfg.dev) console.log(`dopdb listening on :${cfg.port}`);
   }
   return {
-    db: rt.db,
+    db: rt.db as ServerDb<M>,
     listener,
     http,
     specs: rt.specs,
     async close() {
-      if (http) await new Promise<void>((r) => http!.close(() => r()));
+      // Refuse new connections and let requests finish — but a watch never finishes by
+      // itself, so one open browser tab used to keep close() waiting for ever.
+      if (http) {
+        const closed = new Promise<void>((r) => http!.close(() => r()));
+        rt.endWatches();
+        const nudge = setInterval(() => { rt.endWatches(); http!.closeIdleConnections(); }, 50);
+        await closed;
+        clearInterval(nudge);
+      } else rt.endWatches();
       await rt.close();
     },
   };
@@ -1534,125 +921,90 @@ export function createNextHandler(cfg: ServeConfig): {
   OPTIONS: NextRouteHandler;
 } {
   let rtPromise: Promise<Runtime> | null = null;
-  const getRuntime = () => (rtPromise ??= buildRuntime(cfg));
+  // a failed start is retried by the next request, not remembered for ever
+  const getRuntime = () => (rtPromise ??= buildRuntime(cfg).catch((e) => { rtPromise = null; throw e; }));
   const handler: NextRouteHandler = async (req, ctx) => {
     // Answer CORS preflight without opening a KVRocks connection.
     if (req.method.toUpperCase() === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeadersWeb(cfg.cors, req.headers.get("origin") ?? undefined) });
+      return new Response(null, { status: 204, headers: corsHeaders(cfg.cors, req.headers.get("origin") ?? undefined) });
     }
-    const rt = await getRuntime();
-    return webHandle(rt, req, ctx);
+    return webHandle(getRuntime, cfg.cors, req, ctx);
   };
   return { GET: handler, POST: handler, OPTIONS: handler };
 }
 
-function corsHeadersWeb(cors: string[] | undefined, origin: string | undefined): Record<string, string> {
-  const h: Record<string, string> = {};
-  if (cors && cors.length) {
-    const allow = cors.includes("*") ? "*" : origin && cors.includes(origin) ? origin : "";
-    if (allow) {
-      h["Access-Control-Allow-Origin"] = allow;
-      h["Vary"] = "Origin";
-      h["Access-Control-Allow-Headers"] = "Authorization, Content-Type, Last-Event-ID";
-      h["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-    }
-  }
-  return h;
-}
-
 async function webHandle(
-  rt: Runtime,
+  runtime: () => Promise<Runtime>,
+  corsOrigins: string[] | undefined,
   req: Request,
   ctx?: { params?: Record<string, string | string[]> | Promise<Record<string, string | string[]>> },
 ): Promise<Response> {
-  const cors = corsHeadersWeb(rt.cors, req.headers.get("origin") ?? undefined);
-  if (req.method.toUpperCase() === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-
-  // Next.js catch-all params (e.g. { slug: ["hget","users"] }) give the segments
-  // after the mount point directly — prefix-agnostic, zero config.
-  let segments: string[] | undefined;
-  if (ctx?.params) {
-    const params = await ctx.params;
-    const vals = Object.values(params);
-    const arr = vals.find((v) => Array.isArray(v)) as string[] | undefined;
-    segments = arr ?? (vals.length ? vals.flatMap((v) => (Array.isArray(v) ? v : [v])) as string[] : undefined);
-  }
-
-  const url = new URL(req.url);
+  const cors = corsHeaders(corsOrigins, req.headers.get("origin") ?? undefined);
   const method = req.method.toUpperCase();
-  const tooLarge = () =>
-    new Response(JSON.stringify({ error: "request body too large", code: "payload_too_large" }), {
-      status: 413,
-      headers: { "Content-Type": "application/json", ...cors },
-    });
-
-  // Content-Length is a hint, not a limit. A chunked request (or HTTP/2, or a
-  // proxy that re-frames the body) carries no Content-Length at all, so the
-  // header check alone read `0`, waved the request through, and then buffered
-  // the whole body — an unbounded allocation from an unauthenticated request.
-  // The bytes are counted as they arrive, which is what the Node adapter has
-  // always done.
-  if (Number(req.headers.get("content-length") ?? "0") > MAX_BODY) return tooLarge();
-  let bodyText = "";
-  if (method !== "GET" && method !== "HEAD" && req.body) {
-    const reader = req.body.getReader();
-    const chunks: Buffer[] = [];
-    let seen = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      seen += value.byteLength;
-      if (seen > MAX_BODY) {
-        await reader.cancel().catch(() => {});
-        return tooLarge();
-      }
-      chunks.push(Buffer.from(value));
-    }
-    bodyText = Buffer.concat(chunks).toString("utf8");
-  }
-  const input: ReqInput = {
-    method,
-    url,
-    bodyText,
-    segments,
-    header: (n) => req.headers.get(n) ?? undefined,
-    remoteAddr: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "",
-  };
-
+  const url = new URL(req.url);
+  const answer = (status: number, body: unknown): Response => new Response(toJSON(body), { status, headers: { ...JSON_HEADERS, ...cors } });
   try {
-    const outcome = await rt.resolve(input);
-    if (outcome.kind === "json") {
-      return new Response(JSON.stringify(outcome.body ?? null), {
-        status: outcome.status,
-        headers: { "Content-Type": "application/json", ...cors },
-      });
-    }
-    // watch → SSE via a ReadableStream.
-    const { backend, coll, scope } = outcome;
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const enc = new TextEncoder();
-        let closed = false;
-        const sink: SSESink = {
-          write: (s) => { if (!closed) try { controller.enqueue(enc.encode(s)); } catch { /* closed */ } },
-          close: () => { if (!closed) { closed = true; try { controller.close(); } catch { /* closed */ } } },
-          onAbort: (cb) => req.signal?.addEventListener("abort", cb),
-        };
-        void streamWatch(backend, coll, scope, sink);
-      },
+    const rt = await runtime();
+    // Next.js catch-all params (e.g. { slug: ["hget","users"] }) are the segments after
+    // the mount point, already decoded.
+    const params = await ctx?.params;
+    const segments = params && Object.values(params).flat();
+    const out = await rt.resolve({
+      method, url, segments: segments?.length ? segments : undefined,
+      bodyText: method === "GET" || method === "HEAD" ? "" : await readWebBody(req),
+      header: (n) => req.headers.get(n) ?? undefined,
+      remoteAddr: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "",
     });
-    return new Response(stream, {
-      status: 200,
-      headers: { ...SSE_HEADERS, ...cors },
-    });
+    if (out.kind === "json") return answer(out.status, out.body);
+
+    const enc = new TextEncoder();
+    let stop = (): void => {}, done = false;
+    let ping: ReturnType<typeof setInterval> | undefined;
+    let ctl!: ReadableStreamDefaultController<Uint8Array>;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      clearInterval(ping);
+      stop();
+      try { ctl.close(); } catch { /* already closed */ }
+    };
+    const write = (s: string): void => {
+      if (done) return;
+      const b = enc.encode(s);
+      ctl.enqueue(b);
+      if ((ctl.desiredSize ?? 0) < -MAX_LAG) finish();
+    };
+    const stream = new ReadableStream<Uint8Array>(
+      { start: (c) => { ctl = c; }, cancel: finish },
+      { highWaterMark: 1 << 16, size: (b) => b?.byteLength ?? 0 },
+    );
+    stop = await out.open({ event: (json) => write(`data: ${json}\n\n`), end: finish });
+    if (done) stop();
+    req.signal?.addEventListener("abort", finish);
+    ping = setInterval(() => write(": ping\n\n"), PING_MS);
+    write(": connected\n\n");
+    return new Response(stream, { status: 200, headers: { ...SSE_HEADERS, ...cors } });
   } catch (e) {
-    const status = e instanceof DopdbError ? e.status : 500;
-    const code = e instanceof DopdbError ? e.code : "error";
-    const message = e instanceof DopdbError ? e.message : ((e as Error)?.message ?? "internal error");
-    return new Response(JSON.stringify({ error: message, code }), {
-      status,
-      headers: { "Content-Type": "application/json", ...cors },
-    });
+    const o = errorOutcome(e, `${method} ${url.pathname}`);
+    return answer(o.status, o.body);
+  }
+}
+
+/** Count the bytes as they arrive: a chunked request carries no Content-Length. */
+async function readWebBody(req: Request): Promise<string> {
+  if (Number(req.headers.get("content-length") ?? "0") > MAX_BODY) throw new PayloadTooLargeError();
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  for (let size = 0; ; ) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks).toString("utf8");
+    size += value.byteLength;
+    if (size > MAX_BODY) {
+      await reader.cancel().catch(() => {});
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(value);
   }
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "@kequnyang/dopdb",
-  "version": "0.2.0",
-  "description": "One schema, two equivalent engines (Go + TypeScript), one wire protocol. Declare a collection once and get native types, runtime validation, a typed browser client (fetch), and a Node + KVRocks server — no codegen, no double-write. Redis-compatible data structures (Hash/String/List/Set/ZSet) stored natively on KVRocks, values encoded as CBOR.",
+  "version": "0.3.0",
+  "description": "One schema, two equivalent engines (Go + TypeScript), one wire protocol. Declare a collection once and get native types, runtime validation, a typed browser client (fetch), and a Node + KVRocks server — no codegen, no double-write. Redis-compatible data structures (Hash/String/List/Set/ZSet) stored natively on KVRocks, values encoded as canonical CBOR.",
   "type": "module",
   "license": "MIT",
   "author": "doptime",
@@ -66,7 +66,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "test:types": "tsc -p tsconfig.json --noEmit",
-    "prepublishOnly": "npm run clean && npm run typecheck && npm run build"
+    "prepublishOnly": "npm run clean && npm run typecheck && npm run build",
+    "test:unit": "node --import tsx --test test/spec.test.ts test/query.test.ts test/sql.test.ts test/codec.test.ts test/schema.test.ts"
   },
   "publishConfig": {
     "access": "public"
@@ -87,8 +88,5 @@
   },
   "engines": {
     "node": ">=20"
-  },
-  "dependencies": {
-    "cbor-x": "^1.5.9"
   }
 }

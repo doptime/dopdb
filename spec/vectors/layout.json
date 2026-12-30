@@ -1,0 +1,23 @@
+{
+  "keys": [
+    ["app", "docs", ["users"], "app:h:users"],
+    ["app", "uniq", ["users", "email"], "app:u:users:email"],
+    ["app", "owned", ["notes", "alice"], "app:o:notes:alice"],
+    ["app", "owned", ["notes", "a:b"], "app:o:notes:a%3Ab"],
+    ["app", "events", ["notes"], "app:e:notes"],
+    ["app", "meta", [], "app:m"],
+    ["", "docs", ["users"], "h:users"],
+    ["app", "string", ["cfg"], "app:s:cfg:"],
+    ["app", "list", ["cfg"], "app:l:cfg:"],
+    ["app", "set", ["cfg"], "app:t:cfg:"],
+    ["app", "zset", ["cfg"], "app:z:cfg:"],
+    ["app", "string", ["cfg", "alice"], "app:s:cfg@alice:"],
+    ["app", "string", ["cfg", "x@y.io"], "app:s:cfg@x%40y.io:"],
+    ["app", "list", ["cfg", "用户*"], "app:l:cfg@%E7%94%A8%E6%88%B7%2A:"]
+  ],
+  "names": {
+    "good": ["users", "Users2", "order-items", "a.b_c", "用户", "~x"],
+    "bad": ["", "a:b", "a@b", "a/b", "a b", "a*", "a?", "a[b", "a{b}", "a%b", "a#b", "a&b", "a\tb", "a\\b", "a\"b"]
+  },
+  "namespaces": { "good": ["app", "app_v2", "a.b-c", ""], "bad": ["a:b", "a*", "a b", "a{b}"] }
+}

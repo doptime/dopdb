@@ -27,8 +27,8 @@ test("comparisons and predicates compile to the expected filters", () => {
     ["SELECT * FROM t WHERE a BETWEEN 1 AND 5", { a: { $gte: 1, $lte: 5 } }],
     ["SELECT * FROM t WHERE a IS NULL", { a: null }],
     ["SELECT * FROM t WHERE a IS NOT NULL", { a: { $ne: null } }],
-    ["SELECT * FROM t WHERE a LIKE 'ab%'", { a: { $regex: "^ab.*$" } }],
-    ["SELECT * FROM t WHERE a ILIKE 'ab%'", { a: { $regex: "^ab.*$", $options: "i" } }],
+    ["SELECT * FROM t WHERE a LIKE 'ab%'", { a: { $regex: "^ab", $options: "s" } }],
+    ["SELECT * FROM t WHERE a ILIKE 'ab%'", { a: { $regex: "^ab", $options: "is" } }],
     ["SELECT * FROM t WHERE addr.city = 'NY'", { "addr.city": "NY" }],
     ["SELECT * FROM t WHERE _id = 'k1'", { _id: "k1" }],
   ];

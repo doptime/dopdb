@@ -11,7 +11,7 @@ import (
 // registration and authorization together, no per-command Grant bookkeeping.
 type Perm uint64
 
-// One bit per command in the closed vocabulary (see httpserve.dataCommands).
+// One bit per command in the closed vocabulary (see commands.go).
 const (
 	HGet Perm = 1 << iota
 	HSet
@@ -89,25 +89,6 @@ const (
 	HashAll = All
 )
 
-// cmdPerm maps an HTTP command string (upper-case) to its Perm bit.
-var cmdPerm = map[string]Perm{
-	"HGET": HGet, "HSET": HSet, "HSETNX": HSetNX, "HDEL": HDel, "DEL": Del,
-	"HEXISTS": HExists, "HGETALL": HGetAll, "HKEYS": HKeys, "HVALS": HVals,
-	"HLEN": HLen, "HINCRBY": HIncrBy, "HINCRBYFLOAT": HIncrByFloat,
-	"HMSET": HMSet, "HMGET": HMGet, "COUNT": Count, "FIND": Find,
-	"FINDONE": FindOne, "WATCH": Watch, "SQL": SQL,
-	"HSCAN": HScan, "HSCANNOVALUES": HScanNoValues, "HRANDFIELD": HRandField,
-	"STRGET": StrGet, "STRSET": StrSet, "STRSETALL": StrSetAll, "STRGETALL": StrGetAll, "STRDEL": StrDel,
-	"SADD": SAdd, "SREM": SRem, "SMEMBERS": SMembers, "SISMEMBER": SIsMember, "SCARD": SCard,
-	"LPUSH": LPush, "RPUSH": RPush, "LPOP": LPop, "RPOP": RPop, "LRANGE": LRange,
-	"LLEN": LLen, "LINDEX": LIndex, "LSET": LSet, "LREM": LRem, "LTRIM": LTrim,
-	"LINSERTBEFORE": LInsertBefore, "LINSERTAFTER": LInsertAfter,
-	"ZADD": ZAdd, "ZREM": ZRem, "ZSCORE": ZScore, "ZCARD": ZCard, "ZCOUNT": ZCount, "ZINCRBY": ZIncrBy,
-	"ZRANGE": ZRange, "ZREVRANGE": ZRevRange, "ZRANGEBYSCORE": ZRangeByScore, "ZREVRANGEBYSCORE": ZRevRangeByScore,
-	"ZRANK": ZRank, "ZREVRANK": ZRevRank, "ZPOPMIN": ZPopMin, "ZPOPMAX": ZPopMax,
-	"ZREMRANGEBYRANK": ZRemRangeByRank, "ZREMRANGEBYSCORE": ZRemRangeByScore,
-}
-
 var (
 	httpPerms   = map[string]Perm{}
 	httpPermsMu sync.RWMutex
@@ -136,11 +117,8 @@ func HttpAllowed(cmd, coll string) bool {
 	if !ok {
 		return false
 	}
-	bit, ok := cmdPerm[strings.ToUpper(cmd)]
-	if !ok {
-		return false
-	}
-	return p&bit != 0
+	c, ok := LookupCommand(cmd)
+	return ok && p&c.Bit != 0
 }
 
 // SetHttpPerm lets an agent (or runtime) overwrite a collection's exposed
@@ -157,26 +135,27 @@ func SetHttpPerm(coll string, perms ...Perm) {
 	setHTTPPerm(coll, p)
 }
 
-// HttpPermNames renders a Perm bitmask as the sorted command names it grants —
+// HttpPermNames renders a Perm bitmask as the command names it grants —
 // handy for an audit agent introspecting what a collection currently exposes.
 func HttpPermNames(p Perm) []string {
-	order := []struct {
-		bit  Perm
-		name string
-	}{
-		{HGet, "hget"}, {HSet, "hset"}, {HSetNX, "hsetnx"}, {HDel, "hdel"}, {Del, "del"},
-		{HExists, "hexists"}, {HGetAll, "hgetall"}, {HKeys, "hkeys"}, {HVals, "hvals"},
-		{HLen, "hlen"}, {HIncrBy, "hincrby"}, {HIncrByFloat, "hincrbyfloat"},
-		{HMSet, "hmset"}, {HMGet, "hmget"}, {Count, "count"}, {Find, "find"},
-		{FindOne, "findone"}, {Watch, "watch"}, {SQL, "sql"},
-		{HScan, "hscan"}, {HScanNoValues, "hscannovalues"}, {HRandField, "hrandfield"},
-		{StrGet, "strget"}, {StrSet, "strset"}, {StrSetAll, "strsetall"}, {StrGetAll, "strgetall"}, {StrDel, "strdel"}, {SAdd, "sadd"}, {SRem, "srem"}, {SMembers, "smembers"}, {SIsMember, "sismember"}, {SCard, "scard"}, {LPush, "lpush"}, {RPush, "rpush"}, {LPop, "lpop"}, {RPop, "rpop"}, {LRange, "lrange"}, {LLen, "llen"}, {LIndex, "lindex"}, {LSet, "lset"}, {LRem, "lrem"}, {LTrim, "ltrim"}, {LInsertBefore, "linsertbefore"}, {LInsertAfter, "linsertafter"}, {ZAdd, "zadd"}, {ZRem, "zrem"}, {ZScore, "zscore"}, {ZCard, "zcard"}, {ZCount, "zcount"}, {ZIncrBy, "zincrby"}, {ZRange, "zrange"}, {ZRevRange, "zrevrange"}, {ZRangeByScore, "zrangebyscore"}, {ZRevRangeByScore, "zrevrangebyscore"}, {ZRank, "zrank"}, {ZRevRank, "zrevrank"}, {ZPopMin, "zpopmin"}, {ZPopMax, "zpopmax"}, {ZRemRangeByRank, "zremrangebyrank"}, {ZRemRangeByScore, "zremrangebyscore"},
-	}
 	var out []string
-	for _, o := range order {
-		if p&o.bit != 0 {
-			out = append(out, o.name)
+	for _, c := range commands {
+		if p&c.Bit != 0 {
+			out = append(out, strings.ToLower(c.Name))
 		}
 	}
 	return out
+}
+
+// permsFrom folds the variadic HttpOn perms into one bitmask, with the debug
+// default (everything on) when none are given.
+func permsFrom(perms []Perm) Perm {
+	if len(perms) == 0 {
+		return All
+	}
+	var p Perm
+	for _, x := range perms {
+		p |= x
+	}
+	return p
 }

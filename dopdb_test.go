@@ -199,7 +199,7 @@ func TestIntegrationFindAndAtomicIncr(t *testing.T) {
 		t.Errorf("Find $gte => %d docs, err=%v", len(adults), err)
 	}
 
-	// HIncrBy is a WATCH-guarded atomic increment on a field inside the document.
+	// HIncrBy is an atomic increment on a field inside the document.
 	if err := users.HIncrBy("k0", "age", 5); err != nil {
 		t.Fatalf("HIncrBy: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestIntegrationFindAndAtomicIncr(t *testing.T) {
 }
 
 // Concurrent increments must all land: this is the property the Mongo build got
-// from $inc and the KVRocks build gets from WATCH/MULTI.
+// from $inc and the KVRocks build gets from a compare-and-set commit.
 func TestIntegrationIncrIsAtomic(t *testing.T) {
 	defer withTestDS(t)()
 	counters := New[string, *itUser](WithCollection("it_counter"))
@@ -392,15 +392,13 @@ func TestIntegrationScopedWrite(t *testing.T) {
 
 // ---- watch integration tests -------------------------------------------------
 //
-// Mongo change streams are gone; watch now consumes dopdb's own publication
-// channel. The observable contract is unchanged: writes are delivered, and a
-// scoped watcher never sees deletes (they carry no document to scope on).
+// watch consumes dopdb's own publication channel (events.go).
 
 func TestIntegrationWatchInsertUpdate(t *testing.T) {
 	defer withTestDS(t)()
 	users := New[string, itUser](WithCollection("users_it_watch"))
 
-	b, ok := defaultDatasources.get("")
+	b, ok := registered.Load().get("")
 	if !ok {
 		t.Fatal("no backend")
 	}
@@ -411,9 +409,9 @@ func TestIntegrationWatchInsertUpdate(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		_ = b.watch(ctx, "users_it_watch", nil, func(op, id string, raw []byte) error {
+		_ = b.watch(ctx, "users_it_watch", Scope{}, nil, func(ev changeEvent) error {
 			mu.Lock()
-			ops = append(ops, op)
+			ops = append(ops, ev.op)
 			mu.Unlock()
 			return nil
 		})
@@ -444,57 +442,37 @@ func TestIntegrationWatchInsertUpdate(t *testing.T) {
 	}
 }
 
-func TestIntegrationWatchScopedDelete(t *testing.T) {
+// A scoped watcher sees its own documents only — and its own deletes, which v0.2 could
+// not deliver because a delete carries no document to test the owner on.
+func TestIntegrationWatchScoped(t *testing.T) {
 	defer withTestDS(t)()
-	users := New[string, itUser](WithCollection("users_it_watch_del"))
+	SetOwnerScope("it_watch_scoped", "name", "uid")
+	users := New[string, itUser](WithCollection("it_watch_scoped"))
+	b := backendFor("")
 
-	b, ok := defaultDatasources.get("")
-	if !ok {
-		t.Fatal("no backend")
-	}
-
-	var mu sync.Mutex
-	var ops []string
-	done := make(chan struct{})
-
-	scope := M{"name": "Alice"}
+	events := make(chan string, 20)
+	ready := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		_ = b.watch(ctx, "users_it_watch_del", scope, func(op, id string, raw []byte) error {
-			mu.Lock()
-			ops = append(ops, op)
-			mu.Unlock()
-			return nil
-		})
-		close(done)
+		_ = b.watch(ctx, "it_watch_scoped", Scope{Field: "name", Owner: "Alice"}, func() { close(ready) },
+			func(ev changeEvent) error { events <- ev.op + " " + ev.id; return nil })
 	}()
-
-	time.Sleep(300 * time.Millisecond)
-	_ = users.HSet("k1", itUser{Name: "Alice", Email: "alice@x.io", Age: 30})
-	_ = users.Del("k1")
-	time.Sleep(500 * time.Millisecond)
-
-	cancel()
-	<-done
-
-	mu.Lock()
-	defer mu.Unlock()
-	t.Logf("scoped watch events: %v", ops)
-
-	foundInsert, foundDelete := false, false
-	for _, op := range ops {
-		if op == "insert" || op == "replace" {
-			foundInsert = true
+	<-ready
+	_ = users.HSet("a", itUser{Name: "Alice", Email: "a@x.io"})
+	_ = users.HSet("b", itUser{Name: "Bob", Email: "b@x.io"})
+	_ = users.Del("b")
+	_ = users.HIncrBy("a", "age", 1)
+	_ = users.Del("a")
+	for _, want := range []string{"insert a", "update a", "delete a"} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("event = %q want %q", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no event; want %q", want)
 		}
-		if op == "delete" {
-			foundDelete = true
-		}
-	}
-	if !foundInsert {
-		t.Fatal("expected to see insert event through scoped watch")
-	}
-	if foundDelete {
-		t.Fatal("scoped watch should NOT deliver delete events (no document to scope on)")
 	}
 }
 
@@ -574,7 +552,7 @@ func TestIntegrationDeleteEventsAreExact(t *testing.T) {
 	defer withTestDS(t)()
 	users := New[string, itUser](WithCollection("it_del_events"))
 
-	b, ok := defaultDatasources.get("")
+	b, ok := registered.Load().get("")
 	if !ok {
 		t.Fatal("no backend")
 	}
@@ -583,10 +561,10 @@ func TestIntegrationDeleteEventsAreExact(t *testing.T) {
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		_ = b.watch(ctx, "it_del_events", nil, func(op, id string, raw []byte) error {
-			if op == "delete" {
+		_ = b.watch(ctx, "it_del_events", Scope{}, nil, func(ev changeEvent) error {
+			if ev.op == "delete" {
 				mu.Lock()
-				deleted = append(deleted, id)
+				deleted = append(deleted, ev.id)
 				mu.Unlock()
 			}
 			return nil

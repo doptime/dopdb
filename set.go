@@ -2,158 +2,132 @@ package dopdb
 
 import (
 	"context"
-	"errors"
-	"sort"
+	"slices"
 )
 
 // ----------------------------------------------------------------------------
-// SetCollection — the Redis Set key type, natively.
-//
-// Mongo held {_id, members:[M], owner?} and leaned on $addToSet/$pull to fake
-// set semantics. KVRocks stores a real Redis set at <ns>:<coll>:<key>, so SADD/
-// SREM/SMEMBERS/SISMEMBER/SCARD are the actual commands and deduplication is the
-// server's job. Members are CBOR-encoded in canonical form, which is what makes
-// deduplication correct: two equal values always produce identical bytes.
-//
-// SMEMBERS order is unspecified in Redis, so dopdb sorts the encoded members
-// before decoding. A set has no order to preserve; a stable answer is worth more
-// than the accident of the server's iteration.
+// SetCollection — the Redis Set type. Members are any JSON value, stored in canonical
+// CBOR, which is what makes deduplication mean "equal" (codec.go normalize).
 // ----------------------------------------------------------------------------
 
-// SetCollection is the typed handle to a Redis-Set collection.
-type SetCollection[K comparable] struct {
-	k keyspace
-}
+// SetCollection is the handle to a Redis-Set collection.
+type SetCollection[K comparable] struct{ entries[K] }
 
 // NewSet constructs a Set collection. WithCollection names it.
 func NewSet[K comparable](opts ...Option) *SetCollection[K] {
-	return &SetCollection[K]{k: newKeyspace("NewSet", opts...)}
+	return &SetCollection[K]{newEntries[K]("NewSet", KindSet, opts)}
 }
 
-// Collection returns the collection name.
-func (s *SetCollection[K]) Collection() string { return s.k.coll }
-
-// HttpOn exposes this Set collection over HTTP and declares its command set.
+// HttpOn exposes this collection over HTTP and declares its command set.
 func (s *SetCollection[K]) HttpOn(perms ...Perm) *SetCollection[K] {
-	setHTTPPerm(s.k.coll, permsFrom(perms))
+	setHTTPPerm(s.coll, permsFrom(perms))
 	RegisterHttp(s)
 	return s
 }
 
-// SetAccessor is the runtime surface for S* commands.
-type SetAccessor interface {
-	HttpSAdd(ctx context.Context, ds, key string, members []any, scope M) error
-	HttpSRem(ctx context.Context, ds, key string, members []any, scope M) error
-	HttpSMembers(ctx context.Context, ds, key string, scope M) (any, error)
-	HttpSIsMember(ctx context.Context, ds, key string, member any, scope M) (bool, error)
-	HttpSCard(ctx context.Context, ds, key string, scope M) (int64, error)
+// Ctx returns the same collection bound to ctx.
+func (s *SetCollection[K]) Ctx(ctx context.Context) *SetCollection[K] {
+	c := *s
+	c.ctx = ctx
+	return &c
 }
 
-// HttpSAdd adds members (Redis SADD). The key is created on first add.
-func (s *SetCollection[K]) HttpSAdd(ctx context.Context, ds, key string, members []any, scope M) error {
-	if len(members) == 0 {
-		return nil
-	}
-	b := s.k.backend(ds)
-	rk, err := b.entryKey(s.k.coll, key)
-	if err != nil {
-		return err
-	}
-	if err := b.claimOwner(ctx, s.k.coll, key, scope); err != nil {
-		return err
-	}
-	args, err := encodeItems(members)
-	if err != nil {
-		return err
-	}
-	return b.rdb.SAdd(ctx, rk, args...).Err()
-}
+// As returns one owner's sets; see StringCollection.As.
+func (s *SetCollection[K]) As(owner any) *SetCollection[K] { return &SetCollection[K]{s.as(owner)} }
 
-// HttpSRem removes members (Redis SREM).
-func (s *SetCollection[K]) HttpSRem(ctx context.Context, ds, key string, members []any, scope M) error {
-	if len(members) == 0 {
-		return nil
-	}
-	b := s.k.backend(ds)
-	rk, err := b.entryKey(s.k.coll, key)
-	if err != nil {
-		return err
-	}
-	if err := b.claimOwner(ctx, s.k.coll, key, scope); err != nil {
-		return err
-	}
-	args, err := encodeItems(members)
-	if err != nil {
-		return err
-	}
-	if err := b.rdb.SRem(ctx, rk, args...).Err(); err != nil {
-		return err
-	}
-	// Redis drops the key when the last member goes; the claim must go too.
-	b.releaseIfEmpty(ctx, s.k.coll, key, scope)
-	return nil
-}
-
-// HttpSMembers returns the members (empty if the key is absent).
-func (s *SetCollection[K]) HttpSMembers(ctx context.Context, ds, key string, scope M) (any, error) {
-	b := s.k.backend(ds)
-	rk, kerr := b.entryKey(s.k.coll, key)
-	if kerr != nil {
-		return nil, kerr
-	}
-	if err := b.checkOwner(ctx, s.k.coll, key, scope); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return []any{}, nil // someone else's key looks absent
-		}
-		return nil, err // a real failure must not read as "no data"
-	}
-	raws, err := b.rdb.SMembers(ctx, rk).Result()
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(raws) // Redis set iteration order is unspecified
-	out, err := decodeItems(raws)
-	if err != nil {
-		return nil, err
-	}
-	if out == nil {
-		out = []any{}
-	}
-	return out, nil
-}
-
-// HttpSIsMember reports membership (Redis SISMEMBER).
-func (s *SetCollection[K]) HttpSIsMember(ctx context.Context, ds, key string, member any, scope M) (bool, error) {
-	b := s.k.backend(ds)
-	rk, kerr := b.entryKey(s.k.coll, key)
-	if kerr != nil {
-		return false, kerr
-	}
-	if err := b.checkOwner(ctx, s.k.coll, key, scope); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return false, nil
-		}
-		return false, err
-	}
-	raw, err := encodeCBOR(member)
-	if err != nil {
-		return false, err
-	}
-	return b.rdb.SIsMember(ctx, rk, raw).Result()
-}
-
-// HttpSCard returns the member count (Redis SCARD).
-func (s *SetCollection[K]) HttpSCard(ctx context.Context, ds, key string, scope M) (int64, error) {
-	b := s.k.backend(ds)
-	rk, kerr := b.entryKey(s.k.coll, key)
-	if kerr != nil {
-		return 0, kerr
-	}
-	if err := b.checkOwner(ctx, s.k.coll, key, scope); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return 0, nil
-		}
+// SAdd adds members and returns how many were new.
+func (s *SetCollection[K]) SAdd(key K, members ...any) (int64, error) {
+	r, k, err := s.at(key)
+	if err != nil || len(members) == 0 {
 		return 0, err
 	}
-	return b.rdb.SCard(ctx, rk).Result()
+	args, err := encodeAll(members)
+	if err != nil {
+		return 0, err
+	}
+	return r.SAdd(s.ctx, k, args...).Result()
+}
+
+// SRem removes members and returns how many were there.
+func (s *SetCollection[K]) SRem(key K, members ...any) (int64, error) {
+	r, k, err := s.at(key)
+	if err != nil || len(members) == 0 {
+		return 0, err
+	}
+	args, err := encodeAll(members)
+	if err != nil {
+		return 0, err
+	}
+	return r.SRem(s.ctx, k, args...).Result()
+}
+
+// SMembers returns the members in a stable order (by encoded bytes; Redis promises
+// none). An absent set is empty.
+func (s *SetCollection[K]) SMembers(key K) ([]any, error) {
+	r, k, err := s.at(key)
+	if err != nil {
+		return nil, err
+	}
+	raws, err := r.SMembers(s.ctx, k).Result()
+	slices.Sort(raws)
+	return decodeAll[any](raws, err)
+}
+
+// SIsMember reports membership.
+func (s *SetCollection[K]) SIsMember(key K, member any) (bool, error) {
+	r, k, err := s.at(key)
+	if err != nil {
+		return false, err
+	}
+	raw, err := encodeValue(member)
+	if err != nil {
+		return false, err
+	}
+	return r.SIsMember(s.ctx, k, raw).Result()
+}
+
+// SCard returns the number of members.
+func (s *SetCollection[K]) SCard(key K) (int64, error) {
+	r, k, err := s.at(key)
+	if err != nil {
+		return 0, err
+	}
+	return r.SCard(s.ctx, k).Result()
+}
+
+// HttpExec implements HttpCollection.
+func (s *SetCollection[K]) HttpExec(ctx context.Context, r *HttpReq) (any, error) {
+	h := SetCollection[string]{entries[string](s.request(ctx, r))}
+	key := r.Key()
+	switch r.Cmd {
+	case "SADD", "SREM":
+		ms, err := r.list("members")
+		if err != nil {
+			return nil, err
+		}
+		if r.Cmd == "SADD" {
+			n, err := h.SAdd(key, ms...)
+			return map[string]any{"ok": true, "added": n}, err
+		}
+		n, err := h.SRem(key, ms...)
+		return map[string]any{"ok": true, "removed": n}, err
+	case "SMEMBERS":
+		return h.SMembers(key)
+	case "SISMEMBER":
+		// ?member= can only spell a string; {"member": 7} in a POST body can ask
+		// about any value SADD accepts.
+		var m any = r.Query.Get("member")
+		if len(r.Body) > 0 {
+			var err error
+			if m, err = r.member("member"); err != nil {
+				return nil, err
+			}
+		}
+		is, err := h.SIsMember(key, m)
+		return map[string]any{"member": is}, err
+	case "SCARD":
+		n, err := h.SCard(key)
+		return map[string]any{"card": n}, err
+	}
+	return nil, errWrongCommand(r.Cmd)
 }

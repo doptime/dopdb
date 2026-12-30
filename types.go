@@ -1,6 +1,9 @@
 package dopdb
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ----------------------------------------------------------------------------
 // Core types and sentinels.
@@ -26,12 +29,19 @@ var ErrForbidden = errors.New("dopdb: forbidden")
 // enforces it itself (see index.go), so it needs a sentinel of its own.
 var ErrDuplicate = errors.New("dopdb: duplicate key")
 
-// ErrReservedKey is returned when a String/List/Set/ZSet entry key would collide
-// with one of dopdb's own bookkeeping keys (the owner index, the change channel,
-// a unique-index claim hash). Those live in the same keyspace as user entries, so
-// the names have to be refused rather than silently overwritten — on KVRocks a
-// SET over a hash key does not even raise WRONGTYPE, it converts the type and
-// takes the whole collection's isolation index with it.
+// ErrInvalid marks every error that is the caller's mistake: a malformed body, an
+// operator outside the allowlist, an illegal name. HTTP answers 400. (These used to
+// arrive as anonymous errors and so as 500 — a client bug reported as an outage.)
+var ErrInvalid = errors.New("dopdb: invalid request")
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
+}
+
+// ErrReservedKey is no longer returned: key layout v2 has no reserved entry names
+// (see layout.go).
+//
+// Deprecated: kept so existing errors.Is checks compile.
 var ErrReservedKey = errors.New("dopdb: reserved key name")
 
 // ErrFieldType is returned when an increment targets a field that holds a
@@ -59,30 +69,4 @@ type FindOpt struct {
 type SortKey struct {
 	Field string
 	Asc   bool
-}
-
-// IndexSpec is an index declaration derived from struct tags.
-//
-// KVRocks is a key/value store: it has no secondary indexes and no query
-// planner, so Find scans the collection hash and filters in-process (query.go).
-// That changes what an index declaration can mean:
-//
-//   - Unique — ENFORCED by dopdb itself, via a side hash that claims each value
-//     (index.go). This is the one index kind with observable semantics, and it
-//     is preserved so an `index:"unique"` tag still rejects duplicates.
-//   - Keys / Text / Geo — RECORDED but inert. There is nothing to create on the
-//     server and Find does not consult them. They are kept so the struct tags,
-//     the docs, and the wire vocabulary stay in one language, and so a future
-//     indexing backend needs no tag-format change.
-type IndexSpec struct {
-	// Keys: field -> ascending/descending. Ordered (compound declarations).
-	// Inert on KVRocks — kept for declaration fidelity.
-	Keys []SortKey
-	// Text: full-text fields. Inert on KVRocks.
-	Text []string
-	// Geo: geospatial fields. Inert on KVRocks.
-	Geo []string
-	// Unique is enforced by dopdb on every write path.
-	Unique bool
-	Name   string
 }

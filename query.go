@@ -1,8 +1,10 @@
 package dopdb
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -21,14 +23,49 @@ import (
 // only where the evaluation happens.
 //
 // Consequences worth stating plainly, because they are real:
-//   - Find/Count/FindOne read every field of the collection hash (HSCAN in
-//     pages) and decode each document. Cost is O(collection), not O(result).
-//     Filter on a small collection, or keep the working set addressable by key.
-//   - There is no index-backed ordering. Sort happens after the scan, on the
-//     matched slice.
-//   - Type ordering is dopdb's own (typeRank below), not BSON's. Comparisons
-//     between different types are stable and documented rather than undefined.
+//   - An unscoped Find/Count/FindOne with a filter reads every document of the
+//     collection. Under an owner scope it reads the caller's own (index.go).
+//   - Only the fields the filter and the sort name are decoded (lazy.go).
+//   - There is no index-backed ordering. Sort happens on the matches.
+//   - Sorting orders different types by typeRank, so it is total and never panics.
+//     Comparing in a FILTER does not cross types: {age: {$gt: 5}} is about numbers,
+//     and a document whose age is a string does not match.
+//
+// spec/vectors/query.json is the dialect as data; both engines run every line.
 // ----------------------------------------------------------------------------
+
+// idsIn returns the ids a filter restricts itself to, by {_id: "a"}, {_id: {$eq: "a"}} or
+// {_id: {$in: [...]}} at the top level or under $and. ok is false when it does not. An
+// id is always a string, so other values in the list cannot match and are left out.
+func idsIn(filter M) (ids []string, ok bool) {
+	switch c := filter["_id"].(type) {
+	case string:
+		return []string{c}, true
+	case map[string]any:
+		if s, isStr := c["$eq"].(string); isStr {
+			return []string{s}, true
+		}
+		if list, isList := asSlice(c["$in"]); isList {
+			seen := map[string]bool{}
+			for _, v := range list {
+				if s, isStr := v.(string); isStr && !seen[s] {
+					seen[s] = true
+					ids = append(ids, s)
+				}
+			}
+			return ids, true
+		}
+	}
+	subs, _ := asSlice(filter["$and"])
+	for _, s := range subs {
+		if f, isF := asFilter(s); isF {
+			if ids, ok := idsIn(f); ok {
+				return ids, true
+			}
+		}
+	}
+	return nil, false
+}
 
 // matchFilter reports whether doc satisfies filter. filter must already have
 // passed SanitizeFilter; unknown operators are treated as non-matching rather
@@ -206,10 +243,11 @@ func matchOperators(val any, present bool, ops map[string]any) bool {
 			div, ok1 := asFloat(pair[0])
 			rem, ok2 := asFloat(pair[1])
 			num, ok3 := asFloat(val)
-			if !ok1 || !ok2 || !ok3 || div == 0 {
+			// truncate BEFORE testing for zero: 0.5 truncates to a zero divisor
+			if div = math.Trunc(div); !ok1 || !ok2 || !ok3 || div == 0 {
 				return false
 			}
-			if float64(int64(num)%int64(div)) != rem {
+			if math.Mod(math.Trunc(num), div) != rem {
 				return false
 			}
 		case "$not":
@@ -264,7 +302,16 @@ func matchCompare(val any, present bool, op string, arg any) bool {
 		return false
 	}
 	test := func(v any) bool {
-		c, ok := compareValues(v, arg)
+		x := arg
+		if _, isTime := v.(time.Time); isTime {
+			if t, ok := parseTime(arg); ok {
+				x = t // JSON has no date type, so a filter spells one as a string
+			}
+		}
+		if typeRank(v) != typeRank(x) {
+			return false
+		}
+		c, ok := compareValues(v, x)
 		if !ok {
 			return false
 		}
@@ -293,6 +340,23 @@ func matchCompare(val any, present bool, op string, arg any) bool {
 	return false
 }
 
+// parseTime reads a filter's spelling of an instant: RFC 3339, or a bare date
+// (midnight UTC).
+func parseTime(v any) (time.Time, bool) {
+	switch t := v.(type) {
+	case time.Time:
+		return t, true
+	case string:
+		if len(t) == len("2006-01-02") {
+			d, err := time.Parse("2006-01-02", t)
+			return d, err == nil
+		}
+		d, err := time.Parse(time.RFC3339Nano, t)
+		return d, err == nil
+	}
+	return time.Time{}, false
+}
+
 func matchIn(val any, present bool, arg any) bool {
 	want, ok := asSlice(arg)
 	if !ok {
@@ -310,7 +374,15 @@ func matchIn(val any, present bool, arg any) bool {
 // this is about compile cost and cache hygiene rather than backtracking.
 const maxRegexLen = 512
 
-var regexCache sync.Map // "flags\x00pattern" -> *regexp.Regexp (nil = uncompilable)
+// regexCache maps "flags\x00pattern" to its compiled form (nil = uncompilable). It is
+// bounded: the patterns come from callers, and a cache that never forgets is a memory
+// leak anybody can drive.
+var (
+	regexMu    sync.RWMutex
+	regexCache = map[string]*regexp.Regexp{}
+)
+
+const maxCachedRegexes = 1000
 
 // compileRegex compiles a filter pattern once and reuses it.
 //
@@ -324,8 +396,10 @@ func compileRegex(pat, flags string) *regexp.Regexp {
 		return nil
 	}
 	key := flags + "\x00" + pat
-	if v, ok := regexCache.Load(key); ok {
-		re, _ := v.(*regexp.Regexp)
+	regexMu.RLock()
+	re, ok := regexCache[key]
+	regexMu.RUnlock()
+	if ok {
 		return re
 	}
 	full := pat
@@ -336,7 +410,12 @@ func compileRegex(pat, flags string) *regexp.Regexp {
 	if err != nil {
 		re = nil
 	}
-	regexCache.Store(key, re)
+	regexMu.Lock()
+	if len(regexCache) >= maxCachedRegexes {
+		clear(regexCache)
+	}
+	regexCache[key] = re
+	regexMu.Unlock()
 	return re
 }
 
@@ -506,15 +585,7 @@ func compareValues(a, b any) (int, bool) {
 	case 0:
 		return 0, true
 	case 1:
-		fa, _ := asFloat(a)
-		fb, _ := asFloat(b)
-		switch {
-		case fa < fb:
-			return -1, true
-		case fa > fb:
-			return 1, true
-		}
-		return 0, true
+		return compareNumbers(a, b), true
 	case 2:
 		return strings.Compare(a.(string), b.(string)), true
 	case 3:
@@ -543,17 +614,46 @@ func compareValues(a, b any) (int, bool) {
 	return 0, false
 }
 
+// compareNumbers orders two numbers. Two integers compare as integers: through float64
+// 9007199254740993 equals 9007199254740992, and a 64-bit id matches its neighbour.
+func compareNumbers(a, b any) int {
+	x, ok1 := asInt(a)
+	y, ok2 := asInt(b)
+	if ok1 && ok2 {
+		return cmp.Compare(x, y)
+	}
+	fa, _ := asFloat(a)
+	fb, _ := asFloat(b)
+	return cmp.Compare(fa, fb)
+}
+
+func asInt(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case uint64:
+		return int64(n), n <= math.MaxInt64
+	case int8, int16, int32, uint8, uint16, uint32:
+		f, _ := asFloat(n)
+		return int64(f), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	}
+	return 0, false
+}
+
 // equalValues is deep equality with numeric coercion (a document decoded from
 // CBOR carries int64 where the JSON filter carries float64).
 func equalValues(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	if fa, ok := asFloat(a); ok {
-		if fb, ok := asFloat(b); ok {
-			return fa == fb
-		}
-		return false
+	if _, ok := asFloat(a); ok {
+		_, ok = asFloat(b)
+		return ok && compareNumbers(a, b) == 0
 	}
 	switch av := a.(type) {
 	case string:
@@ -563,14 +663,8 @@ func equalValues(a, b any) bool {
 		bv, ok := b.(bool)
 		return ok && av == bv
 	case time.Time:
-		switch bv := b.(type) {
-		case time.Time:
-			return av.Equal(bv)
-		case string:
-			t, err := time.Parse(time.RFC3339Nano, bv)
-			return err == nil && av.Equal(t)
-		}
-		return false
+		bv, ok := parseTime(b)
+		return ok && av.Equal(bv)
 	case []any:
 		bv, ok := b.([]any)
 		if !ok || len(av) != len(bv) {
@@ -656,12 +750,12 @@ func asFilter(v any) (M, bool) {
 
 // ---- result shaping --------------------------------------------------------
 
-// row is one candidate document during a scan: its id, its decoded form, and
-// the raw bytes to hand back when it survives filtering.
+// row is one candidate document: its id, the fields decoded so far (nil when nothing
+// downstream reads them), and the stored bytes to hand back.
 type row struct {
 	id  string
 	doc map[string]any
-	raw []byte
+	raw string
 }
 
 // rowOrder is the comparison a result set is ordered by: the requested sort keys,
@@ -783,29 +877,69 @@ func retainCap(opt FindOpt) int {
 	return int(n)
 }
 
-// applyFindOpt sorts, skips, limits and projects a matched result set. It is the
-// in-process stand-in for the cursor options the driver used to send.
-func applyFindOpt(rows []row, opt FindOpt) ([]row, error) {
-	if opt.Skip > 0 {
-		if int(opt.Skip) >= len(rows) {
-			rows = nil
-		} else {
-			rows = rows[opt.Skip:]
-		}
+// keeper collects matches: the best n when the query has a limit, all of them when it
+// does not, and each id once (HSCAN may repeat elements while the server resizes).
+type keeper struct {
+	order rowOrder
+	heap  *topN
+	rows  []row
+	seen  map[string]struct{}
+}
+
+func newKeeper(n int, order rowOrder) *keeper {
+	k := &keeper{order: order, seen: map[string]struct{}{}}
+	if n > 0 {
+		k.heap = newTopN(n, order)
 	}
-	if opt.Limit > 0 && int64(len(rows)) > opt.Limit {
-		rows = rows[:opt.Limit]
+	return k
+}
+
+func (k *keeper) push(r row) {
+	if _, dup := k.seen[r.id]; dup {
+		return
 	}
-	if len(opt.Projection) > 0 {
-		for i := range rows {
-			projected := applyProjection(rows[i].doc, opt.Projection)
-			b, err := encodeCBOR(projected)
-			if err != nil {
-				return nil, fmt.Errorf("dopdb: project: %w", err)
-			}
-			rows[i].doc = projected
-			rows[i].raw = b
+	k.seen[r.id] = struct{}{}
+	if k.heap != nil {
+		k.heap.push(r)
+	} else {
+		k.rows = append(k.rows, r)
+	}
+}
+
+func (k *keeper) sorted() []row {
+	if k.heap != nil {
+		return k.heap.sorted()
+	}
+	sort.Slice(k.rows, func(i, j int) bool { return k.order.less(k.rows[i], k.rows[j]) })
+	return k.rows
+}
+
+// pageOf applies skip and limit.
+func pageOf(rows []row, opt FindOpt) []row {
+	rows = rows[min(max(opt.Skip, 0), int64(len(rows))):]
+	if opt.Limit > 0 {
+		rows = rows[:min(opt.Limit, int64(len(rows)))]
+	}
+	return rows
+}
+
+// project replaces each row's document with its projection.
+func project(rows []row, proj M) ([]row, error) {
+	if len(proj) == 0 {
+		return rows, nil
+	}
+	for i := range rows {
+		doc, err := decodeDoc([]byte(rows[i].raw))
+		if err != nil {
+			return nil, err
 		}
+		doc["_id"] = rows[i].id
+		out := applyProjection(doc, proj)
+		b, err := encodeCBOR(out)
+		if err != nil {
+			return nil, fmt.Errorf("dopdb: project: %w", err)
+		}
+		rows[i].doc, rows[i].raw = out, string(b)
 	}
 	return rows, nil
 }
@@ -832,29 +966,6 @@ func sortKeysFromMap(m M) []SortKey {
 		out = append(out, SortKey{Field: k, Asc: asc})
 	}
 	return out
-}
-
-func sortRows(rows []row, keys []SortKey) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		for _, k := range keys {
-			var a, b any
-			if k.Field == "_id" {
-				a, b = rows[i].id, rows[j].id
-			} else {
-				a, _ = lookupPath(rows[i].doc, k.Field)
-				b, _ = lookupPath(rows[j].doc, k.Field)
-			}
-			c, ok := compareValues(a, b)
-			if !ok || c == 0 {
-				continue
-			}
-			if k.Asc {
-				return c < 0
-			}
-			return c > 0
-		}
-		return false
-	})
 }
 
 // applyProjection returns a copy of doc restricted (or reduced) by proj.
@@ -924,4 +1035,62 @@ func setPath(dst map[string]any, path string, val any) {
 		}
 		cur = next
 	}
+}
+
+// setPathStrict is setPath for a value that is about to be stored: it refuses to
+// replace a non-object on the way, which would destroy it.
+func setPathStrict(dst map[string]any, path string, val any) error {
+	parts := strings.Split(path, ".")
+	for i, p := range parts[:len(parts)-1] {
+		next, present := dst[p]
+		m, ok := next.(map[string]any)
+		if !ok {
+			if present && next != nil {
+				return fmt.Errorf("%w: %s holds %s", ErrFieldType, strings.Join(parts[:i+1], "."), typeName(next))
+			}
+			m = map[string]any{}
+			dst[p] = m
+		}
+		dst = m
+	}
+	dst[parts[len(parts)-1]] = val
+	return nil
+}
+
+// number is an increment: an exact integer, or a float.
+type number struct {
+	i     int64
+	f     float64
+	float bool
+}
+
+func intNumber(i int64) number     { return number{i: i} }
+func floatNumber(f float64) number { return number{f: f, float: true} }
+
+// addTo returns old + n. Integers add as integers, so a counter past 2^53 keeps
+// counting. An integral result is stored as an integer: CBOR is typed, and 25.0 where
+// the Go field is an int would not decode.
+func (n number) addTo(old any, path string) (any, error) {
+	if old == nil {
+		old = int64(0)
+	}
+	f, ok := asFloat(old)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s holds %s", ErrFieldType, path, typeName(old))
+	}
+	if i, isInt := asInt(old); isInt && !n.float {
+		sum := i + n.i
+		if (sum > i) != (n.i > 0) && n.i != 0 {
+			return nil, fmt.Errorf("%w: %s would overflow a 64-bit integer", ErrFieldType, path)
+		}
+		return sum, nil
+	}
+	if !n.float {
+		n.f = float64(n.i)
+	}
+	sum := f + n.f
+	if math.IsInf(sum, 0) || math.IsNaN(sum) {
+		return nil, fmt.Errorf("%w: %s would not be a finite number", ErrFieldType, path)
+	}
+	return normalize(sum), nil
 }

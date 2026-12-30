@@ -2,9 +2,12 @@ package dopdb
 
 import (
 	"crypto/rand"
+	"fmt"
+	"log"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,10 +34,36 @@ func SetValidator(fn func(v any) error) { globalValidator = fn }
 // RunValidate runs the process-wide validator (if any) against v. The api
 // package uses this so the whole framework has a single validation config.
 func RunValidate(v any) error {
-	if globalValidator != nil {
-		return globalValidator(v)
+	if globalValidator == nil {
+		warnUnvalidated(reflect.TypeOf(v))
+		return nil
+	}
+	if err := globalValidator(v); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalid, err) // the caller's mistake: 400
 	}
 	return nil
+}
+
+var unvalidated sync.Map // reflect.Type -> already looked at
+
+// warnUnvalidated says once per type that its `validate` tags do nothing. A rule that is
+// written down and silently not applied is worse than no rule.
+func warnUnvalidated(t reflect.Type) {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return
+	}
+	if _, seen := unvalidated.LoadOrStore(t, true); seen {
+		return
+	}
+	for i := 0; i < t.NumField(); i++ {
+		if tag := t.Field(i).Tag.Get("validate"); tag != "" && tag != "-" {
+			log.Printf("dopdb: %s has `validate` tags, but no validator is installed, so they are not checked; see dopdb.SetValidator", t)
+			return
+		}
+	}
 }
 
 // modStep is one parsed `mod:` directive on a field.
@@ -131,12 +160,7 @@ func parseMods(tag string) []modStep {
 // mutated in place; for struct V a mutable copy is made.
 func (p *writePlan) apply(v any) (any, error) {
 	if !p.hasWork {
-		if globalValidator != nil {
-			if err := globalValidator(v); err != nil {
-				return v, err
-			}
-		}
-		return v, nil
+		return v, RunValidate(v)
 	}
 
 	var sv reflect.Value
@@ -151,7 +175,6 @@ func (p *writePlan) apply(v any) (any, error) {
 		cp := reflect.New(p.structType)
 		cp.Elem().Set(reflect.ValueOf(v))
 		sv = cp.Elem()
-		defer func() { v = sv.Interface() }()
 	}
 
 	for _, fm := range p.mods {
@@ -182,12 +205,7 @@ func (p *writePlan) apply(v any) (any, error) {
 	if !p.isPtr {
 		out = sv.Interface()
 	}
-	if globalValidator != nil {
-		if err := globalValidator(out); err != nil {
-			return out, err
-		}
-	}
-	return out, nil
+	return out, RunValidate(out)
 }
 
 func applyStep(field reflect.Value, st modStep) {
@@ -290,10 +308,7 @@ const nanoAlphabet = "useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvw
 func nanoID(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		// crypto/rand failure is fatal in practice; fall back to time-seeded bytes
-		for i := range b {
-			b[i] = byte(time.Now().UnixNano() >> (i % 8))
-		}
+		panic("dopdb: no randomness: " + err.Error()) // a guessable id is worse than none
 	}
 	for i := range b {
 		b[i] = nanoAlphabet[int(b[i])&63]

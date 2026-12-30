@@ -99,12 +99,12 @@ func TestCBOREncodingIsDeterministic(t *testing.T) {
 }
 
 func TestUniqueValueKeyMatchesEqualValues(t *testing.T) {
-	k1, ok1 := uniqueValueKey("ada@x.io")
-	k2, ok2 := uniqueValueKey("ada@x.io")
+	k1, ok1 := uniqueSlot("ada@x.io")
+	k2, ok2 := uniqueSlot("ada@x.io")
 	if !ok1 || !ok2 || k1 != k2 {
 		t.Errorf("equal values produced different unique slots: %q vs %q", k1, k2)
 	}
-	if _, ok := uniqueValueKey(nil); ok {
+	if _, ok := uniqueSlot(nil); ok {
 		t.Error("nil must not claim a unique slot (sparse behaviour)")
 	}
 }

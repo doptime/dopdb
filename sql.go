@@ -1,7 +1,7 @@
 package dopdb
 
 import (
-	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -659,9 +659,9 @@ func (p *sqlParser) parsePredicate() (M, error) {
 		if !ok {
 			return nil, sqlErr("LIKE needs a string pattern")
 		}
-		cond := M{"$regex": likeToRegex(pat)}
+		cond := M{"$regex": likeToRegex(pat), "$options": "s"}
 		if insensitive {
-			cond["$options"] = "i"
+			cond["$options"] = "is"
 		}
 		if negate {
 			return M{"$nor": []any{map[string]any{col: map[string]any(cond)}}}, nil
@@ -723,7 +723,7 @@ func (p *sqlParser) parseLiteral() (any, error) {
 	case tkString:
 		return t.text, nil
 	case tkNumber:
-		return t.num, nil
+		return normalize(json.Number(t.text)), nil // exact for 64-bit integers
 	case tkIdent:
 		switch strings.ToUpper(t.text) {
 		case "TRUE":
@@ -738,26 +738,33 @@ func (p *sqlParser) parseLiteral() (any, error) {
 	return nil, sqlErr("expected a literal value, got %q", t.text)
 }
 
-// likeToRegex converts a SQL LIKE pattern to an anchored regular expression.
-// '%' matches any run of characters, '_' matches exactly one; everything else is
-// literal.
+// likeToRegex converts a SQL LIKE pattern to a regular expression (used with the s
+// flag, so that % and _ match a newline like any other character). % is any run of
+// characters, _ exactly one, the rest is literal. A leading or trailing % becomes a
+// missing anchor rather than ".*": the same matches, found without trying every split.
 func likeToRegex(pat string) string {
+	body := strings.TrimLeft(pat, "%")
 	var b strings.Builder
-	b.WriteString("^")
-	for _, r := range pat {
-		switch r {
-		case '%':
+	if body == pat {
+		b.WriteString("^")
+	}
+	tail := strings.TrimRight(body, "%")
+	for _, r := range tail {
+		switch {
+		case r == '%':
 			b.WriteString(".*")
-		case '_':
+		case r == '_':
 			b.WriteString(".")
-		case '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '\\':
+		case strings.ContainsRune(`.+*?()|[]{}^$\`, r):
 			b.WriteByte('\\')
 			b.WriteRune(r)
 		default:
 			b.WriteRune(r)
 		}
 	}
-	b.WriteString("$")
+	if tail == body && body != "" || pat == "" {
+		b.WriteString("$")
+	}
 	return b.String()
 }
 
@@ -800,5 +807,5 @@ func (c *Collection[K, V]) QueryCount(sqlText string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.backend("").countFilter(context.Background(), c.coll, safe)
+	return c.backendRaw("").countFilter(c.ctx, c.coll, safe, Scope{})
 }

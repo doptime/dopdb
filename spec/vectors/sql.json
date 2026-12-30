@@ -1,0 +1,12 @@
+{
+  "like": [["abc", "^abc$"], ["", "^$"], ["%", ""], ["ab%", "^ab"], ["%ab", "ab$"], ["%ab%", "ab"], ["a%b", "^a.*b$"], ["a_c", "^a.c$"], ["a.c", "^a\\.c$"], ["%%x%%", "x"], ["_%", "^."], ["50\\%", "^50\\\\"]],
+  "filters": [
+    ["SELECT * FROM t WHERE a = 1", { "a": 1 }],
+    ["SELECT * FROM t WHERE a = 1.0", { "a": 1 }],
+    ["SELECT * FROM t WHERE a > -2.5 AND b < 3", { "$and": [{ "a": { "$gt": -2.5 } }, { "b": { "$lt": 3 } }] }],
+    ["SELECT * FROM t WHERE a LIKE '%x%'", { "a": { "$regex": "x", "$options": "s" } }],
+    ["SELECT * FROM t WHERE a ILIKE 'x%'", { "a": { "$regex": "^x", "$options": "is" } }],
+    ["SELECT * FROM t WHERE at >= '2026-01-01'", { "at": { "$gte": "2026-01-01" } }]
+  ],
+  "refused": ["", "DELETE FROM t", "SELECT * FROM t; SELECT 1", "SELECT * FROM t WHERE", "SELECT * FROM a JOIN b", "SELECT * FROM t WHERE a = b"]
+}
